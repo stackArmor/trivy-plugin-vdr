@@ -145,8 +145,9 @@ type ImageInventory struct {
 }
 
 type ResourceInventory struct {
-	// JobCompleted is true only for a standalone Kubernetes Job with Complete=True
-	// and no active pods at inventory time.
+	// JobCompleted is true only for a standalone Kubernetes Job in a terminal
+	// state (Complete=True or Failed=True) with no active or terminating pods
+	// at inventory time.
 	JobCompleted          bool              `json:"jobCompleted,omitempty"`
 	ClassificationSources map[string]string `json:"-"`
 	// DirectNodeAccess prevents Service-only analysis from asserting a negative

@@ -615,7 +615,7 @@ func ScanInventoryWithOptions(ctx context.Context, inventory *model.Inventory, r
 	return findings, warnings, nil
 }
 
-const skippedCompletedJobMessage = "image unavailable in registry (manifest unknown); referenced only by completed standalone Jobs; scan skipped"
+const skippedCompletedJobMessage = "image unavailable in registry (manifest unknown); referenced only by terminated standalone Jobs; scan skipped"
 
 func workloadRef(ref model.ResourceRef) model.ResourceRef {
 	ref.ContainerName, ref.ContainerType, ref.RestartPolicy = "", "", ""
