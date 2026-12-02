@@ -1404,16 +1404,21 @@ func TestCollectExposureObjectsWithExcludeNamespaces(t *testing.T) {
 }
 
 func TestCollectRecordsCompletedStandaloneJobs(t *testing.T) {
+	one := int32(1)
 	for _, tt := range []struct {
 		name      string
 		status    batchv1.JobStatus
 		completed bool
 	}{
 		{name: "completed", status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}, completed: true},
+		{name: "failed-terminal", status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}, completed: true},
 		{name: "active", status: batchv1.JobStatus{Active: 1}},
 		{name: "complete-with-active-pods", status: batchv1.JobStatus{Active: 1, Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}},
-		{name: "failed", status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}},
+		{name: "failed-with-active-pods", status: batchv1.JobStatus{Active: 1, Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}},
+		{name: "complete-with-terminating-pods", status: batchv1.JobStatus{Terminating: &one, Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}},
+		{name: "failed-with-terminating-pods", status: batchv1.JobStatus{Terminating: &one, Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}},
 		{name: "completion-not-true", status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionFalse}}}},
+		{name: "failed-not-true", status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionFalse}}}},
 		{name: "succeeded-count-only", status: batchv1.JobStatus{Succeeded: 1}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

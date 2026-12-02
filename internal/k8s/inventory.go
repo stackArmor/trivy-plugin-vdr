@@ -449,15 +449,26 @@ func (c *Collector) collectJobs(ctx context.Context, namespace string, opts Opti
 			continue
 		}
 		ref := workloadRef("batch/v1", "Job", job.Namespace, job.Name)
-		if resource := builder.addResource(ref, job.Spec.Template.Spec, job.Spec.Template.Annotations, job.Labels, job.Spec.Template.Labels, nil); resource != nil && job.Status.Active == 0 {
-			for _, condition := range job.Status.Conditions {
-				if condition.Type == batchv1.JobComplete && condition.Status == corev1.ConditionTrue {
-					resource.JobCompleted = true
-				}
-			}
+		if resource := builder.addResource(ref, job.Spec.Template.Spec, job.Spec.Template.Annotations, job.Labels, job.Spec.Template.Labels, nil); resource != nil && isTerminalJob(job.Status) {
+			resource.JobCompleted = true
 		}
 	}
 	return nil
+}
+
+func isTerminalJob(status batchv1.JobStatus) bool {
+	if status.Active != 0 {
+		return false
+	}
+	if status.Terminating != nil && *status.Terminating != 0 {
+		return false
+	}
+	for _, condition := range status.Conditions {
+		if (condition.Type == batchv1.JobComplete || condition.Type == batchv1.JobFailed) && condition.Status == corev1.ConditionTrue {
+			return true
+		}
+	}
+	return false
 }
 
 func ownedByCronJob(job batchv1.Job) bool {
