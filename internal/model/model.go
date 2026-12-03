@@ -776,14 +776,15 @@ type ScannerBundleMetadata struct {
 // findings view can publish authoritative per-asset exposure without duplicating
 // the entire findings payload into a second asset-centric section.
 type AssetFacts struct {
-	Resource       ResourceRef          `json:"resource"`
-	Cloud          *ResourceCloud       `json:"cloud,omitempty"`
-	Images         []ContainerImage     `json:"images,omitempty"`
-	Exposure       *Exposure            `json:"exposure,omitempty"`
-	Runtime        *RuntimeMetadata     `json:"runtime,omitempty"`
-	Classification *AssetClassification `json:"classification,omitempty"`
-	Labels         map[string]string    `json:"labels,omitempty"`
-	Posture        *WorkloadPosture     `json:"posture,omitempty"`
+	Resource         ResourceRef          `json:"resource"`
+	Cloud            *ResourceCloud       `json:"cloud,omitempty"`
+	Images           []ContainerImage     `json:"images,omitempty"`
+	Exposure         *Exposure            `json:"exposure,omitempty"`
+	Runtime          *RuntimeMetadata     `json:"runtime,omitempty"`
+	ProviderMetadata map[string]string    `json:"providerMetadata,omitempty"`
+	Classification   *AssetClassification `json:"classification,omitempty"`
+	Labels           map[string]string    `json:"labels,omitempty"`
+	Posture          *WorkloadPosture     `json:"posture,omitempty"`
 }
 
 type ResourceReport struct {

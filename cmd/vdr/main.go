@@ -77,6 +77,8 @@ func run(args []string) error {
 		return runCloudRun(context.Background(), cfg, logger, os.Stdout)
 	case config.SourceECS:
 		return runECS(context.Background(), cfg, logger, os.Stdout)
+	case config.SourceLambda:
+		return runLambda(context.Background(), cfg, logger, os.Stdout)
 	case config.SourceImage:
 		return runImage(context.Background(), cfg, logger, os.Stdout)
 	case config.SourceHelm:
@@ -357,10 +359,10 @@ func runK8s(ctx context.Context, cfg config.Config, logger *log.Logger, stdout i
 		}
 		warnings = append(warnings, exposureWarnings...)
 		for _, w := range exposureWarnings {
-			logger.Warn("%s", w)
+			logger.Info("%s", w)
 		}
 		if len(exposureWarnings) > 0 {
-			logger.Warn("ingress/gateway exposure discovery incomplete (%d error(s) above); workloads will not be reported as not internet-accessible", len(exposureWarnings))
+			logger.Info("ingress/gateway exposure discovery incomplete (%d unavailable inputs); negative reachability was not assessed", len(exposureWarnings))
 		}
 		for _, w := range objects.IgnoredRouteWarnings {
 			logger.Debug("%s (no Gateway listener accepts this route kind)", w)
@@ -453,7 +455,7 @@ func runCloudRun(ctx context.Context, cfg config.Config, logger *log.Logger, std
 		exposures = cloudRunExposures
 		for _, w := range exposureWarnings {
 			warnings = append(warnings, w)
-			logger.Warn("%s", w)
+			logger.Info("%s", w)
 		}
 	}
 	if cfg.ReachabilityOnly {
@@ -514,7 +516,7 @@ func runECS(ctx context.Context, cfg config.Config, logger *log.Logger, stdout i
 	runtimeSignals, runtimeWarnings := client.CollectRuntimeSignals(ctx, cfg.Regions)
 	for _, w := range runtimeWarnings {
 		warnings = append(warnings, w)
-		logger.Warn("%s", w)
+		logger.Info("%s", w)
 	}
 	runtimeMetadata := ecs.AnalyzeRuntime(taskDefinitions, runtimeSignals)
 	ecs.AttachRuntimeMetadata(inventory, runtimeMetadata)
@@ -525,7 +527,7 @@ func runECS(ctx context.Context, cfg config.Config, logger *log.Logger, stdout i
 		exposureGraph, exposureWarnings := client.CollectExposureGraph(ctx, cfg.Regions, taskDefinitions)
 		for _, w := range exposureWarnings {
 			warnings = append(warnings, w)
-			logger.Warn("%s", w)
+			logger.Info("%s", w)
 		}
 		exposures = ecs.AnalyzeExposureFromGraph(inventory, runtimeMetadata, exposureGraph)
 	}

@@ -167,14 +167,15 @@ func assetFacts(reports []model.ResourceReport) []model.AssetFacts {
 	for i := range reports {
 		report := reports[i]
 		facts = append(facts, model.AssetFacts{
-			Resource:       report.Resource,
-			Cloud:          report.Cloud,
-			Images:         report.Images,
-			Exposure:       report.Exposure,
-			Runtime:        report.Runtime,
-			Classification: report.Classification,
-			Labels:         report.Labels,
-			Posture:        report.Posture,
+			Resource:         report.Resource,
+			Cloud:            report.Cloud,
+			Images:           report.Images,
+			Exposure:         report.Exposure,
+			Runtime:          report.Runtime,
+			ProviderMetadata: report.ProviderMetadata,
+			Classification:   report.Classification,
+			Labels:           report.Labels,
+			Posture:          report.Posture,
 		})
 	}
 	return facts
@@ -1326,7 +1327,7 @@ func formatResourceImages(images []model.ContainerImage) string {
 }
 
 func formatExposure(exposure *model.Exposure) string {
-	if exposure == nil {
+	if exposure == nil || exposure.AssessmentStatus == "unassessed" {
 		return "unknown"
 	}
 	if exposure.InternetAccessible {

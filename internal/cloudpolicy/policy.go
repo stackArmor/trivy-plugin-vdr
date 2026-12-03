@@ -233,7 +233,10 @@ func Apply(filename string, inventory *model.Inventory, config *scoring.Config, 
 		resource := &inventory.Resources[i]
 		ref := resource.Resource
 		providerType := "AWS::ECS::TaskDefinition"
-		if inventory.Cloud.Provider == "gcp" {
+		isLambda := ref.Provider == "aws-lambda"
+		if isLambda {
+			providerType = "AWS::Lambda::Function"
+		} else if inventory.Cloud.Provider == "gcp" {
 			providerType = "run.googleapis.com/Service"
 			if ref.Kind == "Job" {
 				providerType = "run.googleapis.com/Job"
@@ -246,6 +249,10 @@ func Apply(filename string, inventory *model.Inventory, config *scoring.Config, 
 			if explicit {
 				resolved[attribute] = value
 				sources[attribute] = "tag-override"
+				if attribute == "internetReachable" && isLambda {
+					resolved[attribute] = strings.ToLower(value)
+					justification = strings.TrimSpace(resource.Labels["vdr.fedramp.io/internet-reachable-justification"])
+				}
 				continue
 			}
 			if attribute != "class" {
@@ -312,7 +319,9 @@ func Apply(filename string, inventory *model.Inventory, config *scoring.Config, 
 		for key, source := range sources {
 			resource.ClassificationSources[key] = "cloudPolicy:" + source
 		}
-		if reachable := resolved["internetReachable"]; reachable != "" {
+		reachable := resolved["internetReachable"]
+		unjustifiedLambdaTag := isLambda && reachable == "false" && sources["internetReachable"] == "tag-override" && justification == ""
+		if reachable != "" && !unjustifiedLambdaTag {
 			if reachable == "false" && sources["internetReachable"] != "tag-override" && strings.TrimSpace(justification) == "" {
 				return fmt.Errorf("internetReachable false requires internetReachableJustification")
 			}
@@ -321,7 +330,13 @@ func Apply(filename string, inventory *model.Inventory, config *scoring.Config, 
 			}
 			attest := func(asset model.ResourceRef) {
 				exposure := exposures[asset]
+				if isLambda && exposure.AssessmentBasis == "observed" && exposure.InternetAccessible {
+					return
+				}
 				exposure.InternetAccessible = reachable == "true"
+				if isLambda {
+					exposure.AssessmentStatus = "assessed"
+				}
 				exposure.Provider = "cloud-policy"
 				exposure.AssessmentBasis = "attested"
 				exposure.Evidence = append(exposure.Evidence, "cloud policy sha256: "+evidence.SHA256, "assignment: "+sources["internetReachable"])
@@ -333,7 +348,7 @@ func Apply(filename string, inventory *model.Inventory, config *scoring.Config, 
 			attest(ref)
 			for _, image := range inventory.Images {
 				for _, asset := range image.Resources {
-					if asset.UID == ref.UID {
+					if asset.UID == ref.UID && (!isLambda || asset.CanonicalID == ref.CanonicalID) {
 						attest(asset)
 					}
 				}
