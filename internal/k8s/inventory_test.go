@@ -1190,7 +1190,13 @@ func unstructuredExposureObject(apiVersion, kind, namespace, name string) *unstr
 func exposureListKinds() map[schema.GroupVersionResource]string {
 	listKinds := map[schema.GroupVersionResource]string{}
 	for _, resource := range exposureResources {
-		listKinds[resource.gvr] = resourceListKind(resource.gvr.Resource)
+		kind := resourceListKind(resource.gvr.Resource)
+		listKinds[resource.gvr] = kind
+		for _, v := range resource.fallbackVersions {
+			gvr := resource.gvr
+			gvr.Version = v
+			listKinds[gvr] = kind
+		}
 	}
 	return listKinds
 }

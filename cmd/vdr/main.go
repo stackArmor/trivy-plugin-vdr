@@ -367,6 +367,12 @@ func runK8s(ctx context.Context, cfg config.Config, logger *log.Logger, stdout i
 		for _, w := range objects.IgnoredRouteWarnings {
 			logger.Debug("%s (no Gateway listener accepts this route kind)", w)
 		}
+		for _, w := range objects.IgnoredOptionalWarnings {
+			logger.Debug("%s (no collected Ingress, IngressClass, or Gateway consumes this optional CRD)", w)
+		}
+		if objects.NodesPrivateReason != "" {
+			logger.Info("node reachability check: %s", objects.NodesPrivateReason)
+		}
 		var exposureConflicts []string
 		objects.InternetAccessibleIngressClasses, objects.InternetAccessibleGatewayClasses,
 			objects.NotInternetAccessibleIngressClasses, objects.NotInternetAccessibleGatewayClasses,

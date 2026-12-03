@@ -3,6 +3,7 @@ package exposure
 import (
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,14 +19,26 @@ type Objects struct {
 	// CollectionComplete requires successful cluster-wide discovery of all
 	// supported route families. Partial or skipped discovery proves no negative.
 	CollectionComplete bool
+	// NodesPrivate is true when cluster-wide Node discovery observed at least
+	// one Node and no Node reported a NodeExternalIP address. When
+	// CollectionComplete is also true, hostNetwork/hostPort workloads without
+	// external routes can be assessed as not internet-reachable.
+	NodesPrivate bool
+	// NodesPrivateReason records why NodesPrivate was set or left false, for
+	// diagnostic logging.
+	NodesPrivateReason string
 	// IgnoredRouteWarnings are route-listing failures that cannot affect
 	// exposure because no collected Gateway listener accepts that route kind.
 	// They do not count against CollectionComplete.
 	IgnoredRouteWarnings []string
-	Services             []corev1.Service
-	Ingresses            []networkingv1.Ingress
-	IngressClasses       []networkingv1.IngressClass
-	Unstructured         []unstructured.Unstructured
+	// IgnoredOptionalWarnings are optional CRD listing failures that cannot
+	// affect exposure because no collected Ingress, IngressClass, or Gateway
+	// can consume that CRD. They do not count against CollectionComplete.
+	IgnoredOptionalWarnings []string
+	Services                []corev1.Service
+	Ingresses               []networkingv1.Ingress
+	IngressClasses          []networkingv1.IngressClass
+	Unstructured            []unstructured.Unstructured
 	// InternetAccessible*Classes and NotInternetAccessible*Classes are class
 	// names an operator declared reachable or not-reachable in the cluster
 	// ConfigMap. Negative lists override positive lists and built-in class
@@ -62,11 +75,54 @@ type ingressServiceRef struct {
 	portNumber int32
 }
 
+type routeReachability int
+
+const (
+	routeUnknown routeReachability = iota
+	routePublic
+	routeInternal
+)
+
+type routeAnalysis struct {
+	exposures                []serviceExposure
+	internalCandidates       []serviceExposure
+	serviceNegativeOverrides map[serviceKey]serviceExposure
+	unresolved               map[serviceKey]bool
+}
+
+func (a *routeAnalysis) markUnresolved(key serviceKey) {
+	if a.unresolved == nil {
+		a.unresolved = map[serviceKey]bool{}
+	}
+	a.unresolved[key] = true
+}
+
+func (a *routeAnalysis) merge(other routeAnalysis) {
+	a.exposures = append(a.exposures, other.exposures...)
+	a.internalCandidates = append(a.internalCandidates, other.internalCandidates...)
+	for key, ex := range other.serviceNegativeOverrides {
+		if a.serviceNegativeOverrides == nil {
+			a.serviceNegativeOverrides = map[serviceKey]serviceExposure{}
+		}
+		a.serviceNegativeOverrides[key] = ex
+	}
+	for key := range other.unresolved {
+		a.markUnresolved(key)
+	}
+}
+
 type gatewayInfo struct {
 	provider                    string
-	public                      bool
+	reachability                routeReachability
+	basis                       string
 	forcedNotInternetAccessible bool
-	evidence                    string
+	evidence                    []string
+}
+
+type awsGatewayLBInfo struct {
+	reachability routeReachability
+	explicit     bool
+	evidence     string
 }
 
 type routeProtocolInfo struct {
@@ -116,17 +172,17 @@ func AnalyzeWithOptions(inventory *model.Inventory, objects Objects, opts Analyz
 	negativeGatewayClassOverrides := stringSet(effectiveNotGateway)
 	negativeServiceOverrides := stringSet(objects.NotInternetAccessibleServices)
 	gateways := indexGateways(objects.Unstructured, gatewayClassOverrides, negativeGatewayClassOverrides)
-	awsGatewayPublic := indexAWSGatewayLoadBalancers(objects.Unstructured)
+	awsGatewayLBs := indexAWSGatewayLoadBalancers(objects.Unstructured)
 	awsTargetGroups := indexAWSTargetGroupConfigurations(objects.Unstructured)
 	referenceGrants := indexReferenceGrants(objects.Unstructured)
 
-	serviceExposures := make([]serviceExposure, 0)
-	serviceExposures = append(serviceExposures, analyzeIngresses(objects.Ingresses, serviceIndex, ingressClasses, ingressClassParams, ingressClassOverrides, negativeIngressClassOverrides, backendConfigs, opts.Declared)...)
-	serviceExposures = append(serviceExposures, analyzeGatewayRoutes(objects.Unstructured, serviceIndex, gateways, awsGatewayPublic, awsTargetGroups, gcpBackendPolicies, referenceGrants)...)
-	serviceExposures = append(serviceExposures, analyzeServiceExposure(objects.Services, opts.Declared, negativeServiceOverrides)...)
+	analysis := routeAnalysis{}
+	analysis.merge(analyzeIngresses(objects.Ingresses, serviceIndex, ingressClasses, ingressClassParams, ingressClassOverrides, negativeIngressClassOverrides, backendConfigs, opts.Declared))
+	analysis.merge(analyzeGatewayRoutes(objects.Unstructured, serviceIndex, gateways, awsGatewayLBs, awsTargetGroups, gcpBackendPolicies, referenceGrants))
+	analysis.merge(analyzeServiceExposure(objects.Services, opts.Declared, negativeServiceOverrides))
 
 	result := map[model.ResourceRef]model.Exposure{}
-	for _, item := range serviceExposures {
+	for _, item := range analysis.exposures {
 		key := serviceKey{namespace: item.serviceNamespace, name: item.serviceName}
 		for _, workload := range workloadsByService[key] {
 			applyWorkloadExposure(result, workload, item.exposure)
@@ -140,30 +196,87 @@ func AnalyzeWithOptions(inventory *model.Inventory, objects Objects, opts Analyz
 		}
 	}
 	if objects.CollectionComplete && !opts.Declared {
-		declaredRoutes := workloadsWithRouteDeclarations(objects, workloadsByService)
+		unresolvedWorkloads := map[model.ResourceRef]bool{}
+		for key := range analysis.unresolved {
+			for _, workload := range workloadsByService[key] {
+				unresolvedWorkloads[workload.Resource] = true
+			}
+		}
+		overriddenWorkloads := map[model.ResourceRef]bool{}
+		for key := range analysis.serviceNegativeOverrides {
+			for _, workload := range workloadsByService[key] {
+				overriddenWorkloads[workload.Resource] = true
+			}
+		}
+		internalByWorkload := map[model.ResourceRef]model.Exposure{}
+		for _, item := range analysis.internalCandidates {
+			key := serviceKey{namespace: item.serviceNamespace, name: item.serviceName}
+			for _, workload := range workloadsByService[key] {
+				if (workload.DirectNodeAccess && !objects.NodesPrivate) || unresolvedWorkloads[workload.Resource] || !negativeAssessedWorkloadKind(workload.Resource.Kind) {
+					continue
+				}
+				mergeInternalCandidate(internalByWorkload, workload.Resource, item.exposure)
+			}
+		}
 		for _, workload := range inventory.Resources {
-			if workload.DirectNodeAccess || declaredRoutes[workload.Resource] {
+			if !negativeAssessedWorkloadKind(workload.Resource.Kind) {
 				continue
 			}
-			switch workload.Resource.Kind {
-			case "Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob":
-			default:
+			// If a workload carries a NotInternetAccessibleServices suppression
+			// alongside an unresolved route (or hostNetwork on non-private nodes),
+			// keep it explicitly unassessed rather than claiming assessed "no".
+			if overriddenWorkloads[workload.Resource] && (unresolvedWorkloads[workload.Resource] || (workload.DirectNodeAccess && !objects.NodesPrivate)) {
+				for _, image := range workload.Images {
+					ref := containerResourceRef(workload.Resource, image)
+					if existing, ok := result[ref]; ok && !existing.InternetAccessible && existing.AssessmentStatus == "" && existing.RouteKind == "Service" {
+						existing.AssessmentStatus = "unassessed"
+						result[ref] = existing
+					}
+				}
 				continue
+			}
+			if (workload.DirectNodeAccess && !objects.NodesPrivate) || unresolvedWorkloads[workload.Resource] {
+				continue
+			}
+			internalEx, hasInternal := internalByWorkload[workload.Resource]
+			if hasInternal && workload.DirectNodeAccess {
+				internalEx.Evidence = appendUnique(internalEx.Evidence, "No Node reports a NodeExternalIP address; hostNetwork/hostPort access is not directly internet-reachable.")
 			}
 			for _, image := range workload.Images {
-				ref := workload.Resource
-				ref.ContainerName = image.Name
-				ref.ContainerType = image.ContainerType
-				ref.RestartPolicy = image.RestartPolicy
-				if _, assessed := result[ref]; assessed {
+				ref := containerResourceRef(workload.Resource, image)
+				if existing, assessed := result[ref]; assessed {
+					// Promote unstamped NotInternetAccessibleServices suppressions
+					// to assessed/attested now that complete discovery confirmed no
+					// unresolved routes target this workload.
+					if overriddenWorkloads[workload.Resource] && !existing.InternetAccessible && existing.AssessmentStatus == "" && existing.RouteKind == "Service" {
+						existing.AssessmentStatus = "assessed"
+						existing.AssessmentBasis = "attested"
+						if workload.DirectNodeAccess {
+							existing.Evidence = appendUnique(existing.Evidence, "No Node reports a NodeExternalIP address; hostNetwork/hostPort access is not directly internet-reachable.")
+						}
+						result[ref] = existing
+					}
 					continue
+				}
+				if hasInternal {
+					ex := cloneExposure(internalEx)
+					if image.ContainerType == "initContainer" && image.RestartPolicy != "Always" {
+						ex.Evidence = appendUnique(ex.Evidence,
+							fmt.Sprintf("init container %s/%s/%s is not internet accessible because restartPolicy is not Always", workload.Resource.Namespace, workload.Resource.Name, image.Name))
+					}
+					result[ref] = ex
+					continue
+				}
+				evidence := "Completed cluster-wide Kubernetes exposure discovery: no supported external Ingress, Gateway route, or LoadBalancer Service targets this workload."
+				if workload.DirectNodeAccess {
+					evidence = "Completed cluster-wide Kubernetes exposure discovery: no supported external Ingress, Gateway route, or LoadBalancer Service targets this workload, and no Node reports a NodeExternalIP address."
 				}
 				result[ref] = model.Exposure{
 					InternetAccessible: false,
 					AssessmentStatus:   "assessed",
 					AssessmentBasis:    "observed",
 					Provider:           "kubernetes",
-					Evidence:           []string{"Completed cluster-wide Kubernetes exposure discovery: no supported external Ingress, Gateway route, or LoadBalancer Service targets this workload."},
+					Evidence:           []string{evidence},
 				}
 			}
 		}
@@ -171,39 +284,52 @@ func AnalyzeWithOptions(inventory *model.Inventory, objects Objects, opts Analyz
 	return result
 }
 
-// An unresolved, unsupported-class, or still-provisioning route is not evidence
-// of absence. Reserve synthesized negatives for workloads with no such targets.
-func workloadsWithRouteDeclarations(objects Objects, selected map[serviceKey][]model.ResourceInventory) map[model.ResourceRef]bool {
-	services := map[serviceKey]bool{}
-	for _, svc := range objects.Services {
-		if svc.Spec.Type == corev1.ServiceTypeLoadBalancer || svc.Spec.Type == corev1.ServiceTypeNodePort || len(svc.Spec.ExternalIPs) > 0 {
-			services[serviceKey{namespace: svc.Namespace, name: svc.Name}] = true
-		}
+func containerResourceRef(base model.ResourceRef, image model.ContainerImage) model.ResourceRef {
+	ref := base
+	ref.ContainerName = image.Name
+	ref.ContainerType = image.ContainerType
+	ref.RestartPolicy = image.RestartPolicy
+	return ref
+}
+
+func negativeAssessedWorkloadKind(kind string) bool {
+	switch kind {
+	case "Pod", "Deployment", "StatefulSet", "DaemonSet", "Job", "CronJob":
+		return true
+	default:
+		return false
 	}
-	for _, ingress := range objects.Ingresses {
-		for _, ref := range ingressServiceRefs(ingress) {
-			services[serviceKey{namespace: ingress.Namespace, name: ref.name}] = true
-		}
+}
+
+func mergeInternalCandidate(index map[model.ResourceRef]model.Exposure, ref model.ResourceRef, candidate model.Exposure) {
+	existing, ok := index[ref]
+	if !ok {
+		index[ref] = cloneExposure(candidate)
+		return
 	}
-	for _, route := range objects.Unstructured {
-		if !hasAPIGroup(route, "gateway.networking.k8s.io") || !isGatewayRouteKind(route.GetKind()) {
+	if candidate.AssessmentBasis == "attested" {
+		existing.AssessmentBasis = "attested"
+	}
+	seenRoutes := map[string]struct{}{}
+	for _, r := range existing.Routes {
+		seenRoutes[routeMetadataDedupKey(r)] = struct{}{}
+	}
+	for _, r := range candidate.Routes {
+		key := routeMetadataDedupKey(r)
+		if _, dup := seenRoutes[key]; dup {
 			continue
 		}
-		for _, ref := range routeBackendRefs(route) {
-			namespace := ref.namespace
-			if namespace == "" {
-				namespace = route.GetNamespace()
-			}
-			services[serviceKey{namespace: namespace, name: ref.name}] = true
-		}
+		seenRoutes[key] = struct{}{}
+		existing.Routes = append(existing.Routes, r)
 	}
-	result := map[model.ResourceRef]bool{}
-	for key := range services {
-		for _, workload := range selected[key] {
-			result[workload.Resource] = true
-		}
+	for _, ev := range candidate.Evidence {
+		existing.Evidence = appendUnique(existing.Evidence, ev)
 	}
-	return result
+	index[ref] = existing
+}
+
+func routeMetadataDedupKey(r model.RouteMetadata) string {
+	return fmt.Sprintf("%s/%s/%s->%s/%s:%d", r.Kind, r.Namespace, r.Name, r.BackendNamespace, r.BackendService, r.BackendServicePort)
 }
 
 func indexServices(services []corev1.Service) map[serviceKey]corev1.Service {
@@ -276,51 +402,73 @@ func analyzeIngresses(
 	negativeClassOverrides map[string]struct{},
 	backendConfigs map[serviceKey]protectionInfo,
 	declared bool,
-) []serviceExposure {
-	exposures := make([]serviceExposure, 0)
+) routeAnalysis {
+	out := routeAnalysis{}
 	for _, ingress := range ingresses {
+		refs := ingressServiceRefs(ingress)
 		// An ingress with no provisioned load balancer is not actually serving
 		// traffic, so it does not expose anything. Skipping it also means that
 		// when a Gateway and an unprovisioned Ingress both target a service, the
-		// Gateway's exposure is the one that applies.
+		// Gateway's exposure is the one that applies. A still-provisioning
+		// ingress cannot prove absence either, so mark its backends unresolved.
 		if !declared && !ingressHasLoadBalancer(ingress) {
+			for _, serviceRef := range refs {
+				out.markUnresolved(serviceKey{namespace: ingress.Namespace, name: serviceRef.name})
+			}
 			continue
 		}
-		provider, public, evidence := classifyIngress(ingress, classes, classParams, classOverrides, negativeClassOverrides)
-		if !public {
-			continue
-		}
-		for _, serviceRef := range ingressServiceRefs(ingress) {
+		provider, reachability, basis, evidence := classifyIngress(ingress, classes, classParams, classOverrides, negativeClassOverrides)
+		for _, serviceRef := range refs {
 			key := serviceKey{namespace: ingress.Namespace, name: serviceRef.name}
 			if _, ok := services[key]; !ok {
 				continue
 			}
-			exposure := model.Exposure{
-				InternetAccessible: true,
-				Provider:           provider,
-				RouteKind:          "Ingress",
-				RouteName:          ingress.Name,
-				Routes:             []model.RouteMetadata{ingressRouteMetadata(ingress, services[key], serviceRef, provider)},
-				Evidence:           []string{evidence},
-			}
-			if provider == "gke" {
-				if protection, ok := backendConfigProtection(services[key], serviceRef, backendConfigs); ok {
-					exposure.InternetAccessible = false
-					exposure.Protection = copyProtection(protection.protection)
-					exposure.Evidence = append(exposure.Evidence, protection.evidence)
+			switch reachability {
+			case routePublic:
+				exposure := model.Exposure{
+					InternetAccessible: true,
+					Provider:           provider,
+					RouteKind:          "Ingress",
+					RouteName:          ingress.Name,
+					Routes:             []model.RouteMetadata{ingressRouteMetadata(ingress, services[key], serviceRef, provider)},
+					Evidence:           append([]string(nil), evidence...),
 				}
-			}
-			if provider == "aws" {
-				if protection, ok := awsALBProtection(ingress); ok {
-					exposure.InternetAccessible = false
-					exposure.Protection = &protection.protection
-					exposure.Evidence = append(exposure.Evidence, protection.evidence)
+				if provider == "gke" {
+					if protection, ok := backendConfigProtection(services[key], serviceRef, backendConfigs); ok {
+						exposure.InternetAccessible = false
+						exposure.Protection = copyProtection(protection.protection)
+						exposure.Evidence = append(exposure.Evidence, protection.evidence)
+					}
 				}
+				if provider == "aws" {
+					if protection, ok := awsALBProtection(ingress); ok {
+						exposure.InternetAccessible = false
+						exposure.Protection = &protection.protection
+						exposure.Evidence = append(exposure.Evidence, protection.evidence)
+					}
+				}
+				out.exposures = append(out.exposures, serviceExposure{serviceNamespace: key.namespace, serviceName: key.name, exposure: exposure})
+			case routeInternal:
+				out.internalCandidates = append(out.internalCandidates, serviceExposure{
+					serviceNamespace: key.namespace,
+					serviceName:      key.name,
+					exposure: model.Exposure{
+						InternetAccessible: false,
+						AssessmentStatus:   "assessed",
+						AssessmentBasis:    basis,
+						Provider:           provider,
+						RouteKind:          "Ingress",
+						RouteName:          ingress.Name,
+						Routes:             []model.RouteMetadata{ingressRouteMetadata(ingress, services[key], serviceRef, provider)},
+						Evidence:           append([]string(nil), evidence...),
+					},
+				})
+			default:
+				out.markUnresolved(key)
 			}
-			exposures = append(exposures, serviceExposure{serviceNamespace: key.namespace, serviceName: key.name, exposure: exposure})
 		}
 	}
-	return exposures
+	return out
 }
 
 // ingressHasLoadBalancer reports whether the ingress has a load balancer address
@@ -334,8 +482,13 @@ func ingressHasLoadBalancer(ingress networkingv1.Ingress) bool {
 	return false
 }
 
-func classifyIngress(ingress networkingv1.Ingress, classes map[string]networkingv1.IngressClass, classParams map[string]string, classOverrides, negativeClassOverrides map[string]struct{}) (string, bool, string) {
+func classifyIngress(ingress networkingv1.Ingress, classes map[string]networkingv1.IngressClass, classParams map[string]string, classOverrides, negativeClassOverrides map[string]struct{}) (string, routeReachability, string, []string) {
 	className := ingressClassName(ingress)
+	// Evaluate built-in observed classification first so operator negative
+	// attestations can record an explicit conflict note when they override an
+	// observed public class/scheme.
+	obsProvider, obsReach, obsEvidence := classifyBuiltinIngress(ingress, className, classes, classParams)
+
 	// An explicit operator label on the IngressClass wins over the built-in class
 	// classification: "true" trusts a class whose edge LB is provisioned outside the
 	// cluster (e.g. ingress-nginx fronted by a standalone-NEG L7 LB), "false" suppresses
@@ -343,9 +496,13 @@ func classifyIngress(ingress networkingv1.Ingress, classes map[string]networking
 	if class, ok := classes[className]; ok {
 		if reachable, set := parseReachableLabel(class.Labels, internetReachableLabel); set {
 			if reachable {
-				return "custom", true, fmt.Sprintf("IngressClass %s labeled %s=true", className, internetReachableLabel)
+				return "custom", routePublic, "attested", []string{fmt.Sprintf("IngressClass %s labeled %s=true", className, internetReachableLabel)}
 			}
-			return "", false, ""
+			ev := []string{fmt.Sprintf("IngressClass %s labeled %s=false", className, internetReachableLabel)}
+			if obsReach == routePublic && obsEvidence != "" {
+				ev = append(ev, fmt.Sprintf("Operator attestation overrides observed public ingress signal: %s", obsEvidence))
+			}
+			return "custom", routeInternal, "attested", ev
 		}
 	}
 	// The central negative list is an operator attestation that an upstream
@@ -353,7 +510,11 @@ func classifyIngress(ingress networkingv1.Ingress, classes map[string]networking
 	// It overrides both the central positive list and built-in detection.
 	if className != "" {
 		if _, ok := negativeClassOverrides[className]; ok {
-			return "", false, ""
+			ev := []string{fmt.Sprintf("Ingress %s/%s uses class %s declared not internet-reachable by cluster ConfigMap %s", ingress.Namespace, ingress.Name, className, ConfigKeyNotInternetAccessibleIngressClasses)}
+			if obsReach == routePublic && obsEvidence != "" {
+				ev = append(ev, fmt.Sprintf("Operator attestation overrides observed public ingress signal: %s", obsEvidence))
+			}
+			return "", routeInternal, "attested", ev
 		}
 	}
 	// A class named in the cluster ConfigMap's internetAccessibleIngressClasses is an
@@ -361,30 +522,51 @@ func classifyIngress(ingress networkingv1.Ingress, classes map[string]networking
 	// labeling the resource. The per-class label above (if set) still wins.
 	if className != "" {
 		if _, ok := classOverrides[className]; ok {
-			return "custom", true, fmt.Sprintf("IngressClass %s declared internet-accessible by cluster ConfigMap %s", className, ConfigKeyInternetAccessibleIngressClasses)
+			return "custom", routePublic, "attested", []string{fmt.Sprintf("IngressClass %s declared internet-accessible by cluster ConfigMap %s", className, ConfigKeyInternetAccessibleIngressClasses)}
 		}
 	}
+	if obsReach == routeUnknown {
+		return obsProvider, routeUnknown, "", nil
+	}
+	return obsProvider, obsReach, "observed", []string{obsEvidence}
+}
+
+func classifyBuiltinIngress(ingress networkingv1.Ingress, className string, classes map[string]networkingv1.IngressClass, classParams map[string]string) (string, routeReachability, string) {
 	switch className {
 	case "gce":
-		return "gke", true, fmt.Sprintf("GKE Ingress %s/%s uses public class gce", ingress.Namespace, ingress.Name)
+		return "gke", routePublic, fmt.Sprintf("GKE Ingress %s/%s uses public class gce", ingress.Namespace, ingress.Name)
 	case "gce-internal":
-		return "gke", false, ""
+		return "gke", routeInternal, fmt.Sprintf("GKE Ingress %s/%s uses internal class gce-internal", ingress.Namespace, ingress.Name)
 	case "alb":
-		if strings.EqualFold(ingress.Annotations["alb.ingress.kubernetes.io/scheme"], "internet-facing") {
-			return "aws", true, fmt.Sprintf("AWS ALB Ingress %s/%s uses internet-facing scheme", ingress.Namespace, ingress.Name)
+		scheme := strings.TrimSpace(ingress.Annotations["alb.ingress.kubernetes.io/scheme"])
+		paramsName := ""
+		paramsScheme := ""
+		if class, ok := classes[className]; ok && class.Spec.Controller == "ingress.k8s.aws/alb" {
+			paramsName = ingressClassParamsName(class)
+			paramsScheme = strings.TrimSpace(classParams[paramsName])
 		}
-		if class, ok := classes[className]; ok {
-			if class.Spec.Controller != "ingress.k8s.aws/alb" {
-				return "", false, ""
+		// In AWS Load Balancer Controller, an explicit IngressClassParams scheme
+		// overrides the Ingress annotation. Check internet-facing in params before
+		// accepting an internal annotation; also keep an internet-facing annotation
+		// conservative (public) if params say internal.
+		if strings.EqualFold(paramsScheme, "internet-facing") {
+			if strings.EqualFold(scheme, "internet-facing") {
+				return "aws", routePublic, fmt.Sprintf("AWS ALB Ingress %s/%s uses internet-facing scheme", ingress.Namespace, ingress.Name)
 			}
-			paramsName := ingressClassParamsName(class)
-			if strings.EqualFold(classParams[paramsName], "internet-facing") {
-				return "aws", true, fmt.Sprintf("AWS ALB IngressClassParams %s uses internet-facing scheme", paramsName)
-			}
+			return "aws", routePublic, fmt.Sprintf("AWS ALB IngressClassParams %s uses internet-facing scheme", paramsName)
 		}
-		return "aws", false, ""
+		if strings.EqualFold(scheme, "internet-facing") {
+			return "aws", routePublic, fmt.Sprintf("AWS ALB Ingress %s/%s uses internet-facing scheme", ingress.Namespace, ingress.Name)
+		}
+		if strings.EqualFold(paramsScheme, "internal") {
+			return "aws", routeInternal, fmt.Sprintf("AWS ALB IngressClassParams %s uses internal scheme", paramsName)
+		}
+		if strings.EqualFold(scheme, "internal") {
+			return "aws", routeInternal, fmt.Sprintf("AWS ALB Ingress %s/%s uses internal scheme", ingress.Namespace, ingress.Name)
+		}
+		return "aws", routeUnknown, ""
 	default:
-		return "", false, ""
+		return "", routeUnknown, ""
 	}
 }
 
@@ -583,46 +765,97 @@ func analyzeGatewayRoutes(
 	objects []unstructured.Unstructured,
 	services map[serviceKey]corev1.Service,
 	gateways map[serviceKey]gatewayInfo,
-	awsGatewayPublic map[serviceKey]string,
+	awsGatewayLBs map[serviceKey]awsGatewayLBInfo,
 	awsTargetGroups map[serviceKey]routeProtocolInfo,
 	gcpBackendPolicies map[serviceKey]protectionInfo,
 	referenceGrants map[string][]referenceGrantInfo,
-) []serviceExposure {
-	exposures := make([]serviceExposure, 0)
+) routeAnalysis {
+	out := routeAnalysis{}
 	for _, route := range objects {
 		routeKind := route.GetKind()
 		if !hasAPIGroup(route, "gateway.networking.k8s.io") || !isGatewayRouteKind(routeKind) {
 			continue
 		}
-		for _, parent := range routeParentRefs(route) {
+		backends := routeBackendRoutes(route)
+		parents := routeParentRefs(route)
+		if len(parents) == 0 {
+			for _, backend := range backends {
+				serviceNamespace := backend.ref.namespace
+				if serviceNamespace == "" {
+					serviceNamespace = route.GetNamespace()
+				}
+				out.markUnresolved(serviceKey{namespace: serviceNamespace, name: backend.ref.name})
+			}
+			continue
+		}
+		for _, parent := range parents {
+			if !isGatewayParentRef(parent) {
+				for _, backend := range backends {
+					serviceNamespace := backend.ref.namespace
+					if serviceNamespace == "" {
+						serviceNamespace = route.GetNamespace()
+					}
+					out.markUnresolved(serviceKey{namespace: serviceNamespace, name: backend.ref.name})
+				}
+				continue
+			}
 			parentNamespace := parent.namespace
 			if parentNamespace == "" {
 				parentNamespace = route.GetNamespace()
 			}
 			gatewayKey := serviceKey{namespace: parentNamespace, name: parent.name}
 			gateway, ok := gateways[gatewayKey]
-			if !ok {
-				continue
+			reachability := routeUnknown
+			provider := ""
+			basis := ""
+			var evidence []string
+			if ok {
+				reachability = gateway.reachability
+				provider = gateway.provider
+				basis = gateway.basis
+				if len(gateway.evidence) > 0 {
+					evidence = append(evidence, gateway.evidence...)
+				}
+				if awsLB, hasAWS := awsGatewayLBs[gatewayKey]; hasAWS {
+					if gateway.forcedNotInternetAccessible {
+						if awsLB.reachability == routePublic && awsLB.evidence != "" {
+							evidence = append(evidence, fmt.Sprintf("Operator attestation overrides observed public gateway signal: %s", awsLB.evidence))
+						}
+					} else {
+						switch awsLB.reachability {
+						case routePublic:
+							reachability = routePublic
+							provider = "aws"
+							basis = "observed"
+							evidence = []string{awsLB.evidence}
+						case routeInternal:
+							if reachability == routeUnknown && awsLB.explicit {
+								reachability = routeInternal
+								provider = "aws"
+								basis = "observed"
+								evidence = []string{awsLB.evidence}
+							}
+						}
+					}
+				}
 			}
-			public := gateway.public
-			evidence := gateway.evidence
-			if awsEvidence, ok := awsGatewayPublic[gatewayKey]; ok && !gateway.forcedNotInternetAccessible {
-				public = true
-				evidence = awsEvidence
-				gateway.provider = "aws"
-			}
-			if !public {
-				continue
-			}
-			for _, backend := range routeBackendRoutes(route) {
+			for _, backend := range backends {
 				serviceNamespace := backend.ref.namespace
 				if serviceNamespace == "" {
 					serviceNamespace = route.GetNamespace()
 				}
+				key := serviceKey{namespace: serviceNamespace, name: backend.ref.name}
 				if serviceNamespace != route.GetNamespace() && !referenceGrantAllows(referenceGrants[serviceNamespace], route, backend.ref) {
+					// Mark cross-namespace backends without a visible ReferenceGrant
+					// unresolved so grant collection/version gaps never produce a
+					// synthesized negative.
+					out.markUnresolved(key)
 					continue
 				}
-				key := serviceKey{namespace: serviceNamespace, name: backend.ref.name}
+				if reachability == routeUnknown {
+					out.markUnresolved(key)
+					continue
+				}
 				routeMetadata := backend.metadata
 				routeMetadata.BackendNamespace = serviceNamespace
 				routeMetadata.BackendService = backend.ref.name
@@ -630,18 +863,35 @@ func analyzeGatewayRoutes(
 					applyServicePortMetadata(&routeMetadata, service, "", backend.portNumber)
 				}
 				applyRouteProtocol(&routeMetadata, gatewayRouteProtocol(routeKind))
-				if gateway.provider == "aws" {
+				if provider == "aws" {
 					applyRouteProtocol(&routeMetadata, awsTargetGroups[key])
+				}
+				if reachability == routeInternal {
+					out.internalCandidates = append(out.internalCandidates, serviceExposure{
+						serviceNamespace: key.namespace,
+						serviceName:      key.name,
+						exposure: model.Exposure{
+							InternetAccessible: false,
+							AssessmentStatus:   "assessed",
+							AssessmentBasis:    basis,
+							Provider:           provider,
+							RouteKind:          routeKind,
+							RouteName:          route.GetName(),
+							Routes:             []model.RouteMetadata{routeMetadata},
+							Evidence:           append([]string(nil), evidence...),
+						},
+					})
+					continue
 				}
 				exposure := model.Exposure{
 					InternetAccessible: true,
-					Provider:           gateway.provider,
+					Provider:           provider,
 					RouteKind:          routeKind,
 					RouteName:          route.GetName(),
 					Routes:             []model.RouteMetadata{routeMetadata},
-					Evidence:           []string{evidence},
+					Evidence:           append([]string(nil), evidence...),
 				}
-				if gateway.provider == "gke" {
+				if provider == "gke" {
 					if protection, ok := gcpBackendPolicies[key]; ok {
 						if protection.protection.Enabled {
 							exposure.InternetAccessible = false
@@ -650,11 +900,11 @@ func analyzeGatewayRoutes(
 						exposure.Evidence = append(exposure.Evidence, protection.evidence)
 					}
 				}
-				exposures = append(exposures, serviceExposure{serviceNamespace: key.namespace, serviceName: key.name, exposure: exposure})
+				out.exposures = append(out.exposures, serviceExposure{serviceNamespace: key.namespace, serviceName: key.name, exposure: exposure})
 			}
 		}
 	}
-	return exposures
+	return out
 }
 
 func indexGateways(objects []unstructured.Unstructured, classOverrides, negativeClassOverrides map[string]struct{}) map[serviceKey]gatewayInfo {
@@ -664,36 +914,52 @@ func indexGateways(objects []unstructured.Unstructured, classOverrides, negative
 			continue
 		}
 		className, _, _ := unstructured.NestedString(object.Object, "spec", "gatewayClassName")
-		provider, public := classifyGatewayClass(className)
-		evidence := ""
-		if public && provider == "gke" {
-			evidence = fmt.Sprintf("GKE Gateway %s/%s uses public class %s", object.GetNamespace(), object.GetName(), className)
+		provider, reachability := classifyGatewayClass(className)
+		basis := ""
+		var evidence []string
+		obsPublicEvidence := ""
+		if provider == "gke" {
+			switch reachability {
+			case routePublic:
+				basis = "observed"
+				obsPublicEvidence = fmt.Sprintf("GKE Gateway %s/%s uses public class %s", object.GetNamespace(), object.GetName(), className)
+				evidence = []string{obsPublicEvidence}
+			case routeInternal:
+				basis = "observed"
+				evidence = []string{fmt.Sprintf("GKE Gateway %s/%s uses internal class %s", object.GetNamespace(), object.GetName(), className)}
+			}
 		}
 		// A central negative class attestation overrides both built-in public-class
 		// detection and the central positive list.
 		if className != "" {
 			if _, ok := negativeClassOverrides[className]; ok {
 				provider = ""
-				public = false
-				evidence = ""
+				reachability = routeInternal
+				basis = "attested"
+				evidence = []string{fmt.Sprintf("Gateway %s/%s uses class %s declared not internet-reachable by cluster ConfigMap %s", object.GetNamespace(), object.GetName(), className, ConfigKeyNotInternetAccessibleGatewayClasses)}
+				if obsPublicEvidence != "" {
+					evidence = append(evidence, fmt.Sprintf("Operator attestation overrides observed public gateway signal: %s", obsPublicEvidence))
+				}
 			}
 		}
 		// A class named in the cluster ConfigMap's internetAccessibleGatewayClasses is an
 		// operator declaration that the class is internet-reachable (its edge LB is built
 		// outside Kubernetes). Built-in public classes already resolved above are
 		// left untouched unless a central negative attestation suppresses them.
-		if !public && className != "" {
+		if reachability != routePublic && className != "" {
 			if _, blocked := negativeClassOverrides[className]; !blocked {
 				if _, ok := classOverrides[className]; ok {
 					provider = "custom"
-					public = true
-					evidence = fmt.Sprintf("Gateway %s/%s uses class %s declared internet-accessible by cluster ConfigMap %s", object.GetNamespace(), object.GetName(), className, ConfigKeyInternetAccessibleGatewayClasses)
+					reachability = routePublic
+					basis = "attested"
+					evidence = []string{fmt.Sprintf("Gateway %s/%s uses class %s declared internet-accessible by cluster ConfigMap %s", object.GetNamespace(), object.GetName(), className, ConfigKeyInternetAccessibleGatewayClasses)}
 				}
 			}
 		}
 		index[serviceKey{namespace: object.GetNamespace(), name: object.GetName()}] = gatewayInfo{
 			provider:                    provider,
-			public:                      public,
+			reachability:                reachability,
+			basis:                       basis,
 			forcedNotInternetAccessible: containsStringSet(negativeClassOverrides, className),
 			evidence:                    evidence,
 		}
@@ -701,37 +967,70 @@ func indexGateways(objects []unstructured.Unstructured, classOverrides, negative
 	return index
 }
 
-func classifyGatewayClass(className string) (string, bool) {
+func classifyGatewayClass(className string) (string, routeReachability) {
 	switch className {
 	case "gke-l7-global-external-managed", "gke-l7-regional-external-managed", "gke-l7-gxlb", "gke-l7-gxlb-mc":
-		return "gke", true
+		return "gke", routePublic
 	case "gke-l7-rilb", "gke-l7-rilb-mc":
-		return "gke", false
+		return "gke", routeInternal
 	default:
-		return "", false
+		return "", routeUnknown
 	}
 }
 
-func indexAWSGatewayLoadBalancers(objects []unstructured.Unstructured) map[serviceKey]string {
-	index := map[serviceKey]string{}
-	internetFacingConfigs := map[serviceKey]struct{}{}
+func indexAWSGatewayLoadBalancers(objects []unstructured.Unstructured) map[serviceKey]awsGatewayLBInfo {
+	index := map[serviceKey]awsGatewayLBInfo{}
+	configSchemes := map[serviceKey]routeReachability{}
+	configExplicitlyBound := map[serviceKey]bool{}
+	record := func(key serviceKey, info awsGatewayLBInfo) {
+		if existing, ok := index[key]; ok && existing.reachability == routePublic {
+			return
+		}
+		index[key] = info
+	}
 
 	for _, object := range objects {
 		if !hasGroupKind(object, "gateway.k8s.aws", "LoadBalancerConfiguration") {
 			continue
 		}
 		scheme, _, _ := unstructured.NestedString(object.Object, "spec", "scheme")
-		if !strings.EqualFold(scheme, "internet-facing") {
+		var reach routeReachability
+		var schemeWord string
+		switch {
+		case strings.EqualFold(scheme, "internet-facing"):
+			reach = routePublic
+			schemeWord = "internet-facing"
+		case strings.EqualFold(scheme, "internal"):
+			reach = routeInternal
+			schemeWord = "internal"
+		default:
 			continue
 		}
 		configKey := serviceKey{namespace: object.GetNamespace(), name: object.GetName()}
-		internetFacingConfigs[configKey] = struct{}{}
-		gatewayName, _, _ := unstructured.NestedString(object.Object, "spec", "targetRef", "name")
-		if gatewayName == "" {
-			gatewayName = object.GetName()
+		configSchemes[configKey] = reach
+		targetName, _, _ := unstructured.NestedString(object.Object, "spec", "targetRef", "name")
+		targetKind, _, _ := unstructured.NestedString(object.Object, "spec", "targetRef", "kind")
+		if targetName != "" && (targetKind == "" || targetKind == "Gateway") {
+			configExplicitlyBound[configKey] = true
+			evidence := fmt.Sprintf("AWS Gateway %s/%s LoadBalancerConfiguration scheme is %s", object.GetNamespace(), targetName, schemeWord)
+			record(serviceKey{namespace: object.GetNamespace(), name: targetName}, awsGatewayLBInfo{
+				reachability: reach,
+				explicit:     true,
+				evidence:     evidence,
+			})
+			continue
 		}
-		evidence := fmt.Sprintf("AWS Gateway %s/%s LoadBalancerConfiguration scheme is internet-facing", object.GetNamespace(), gatewayName)
-		index[serviceKey{namespace: object.GetNamespace(), name: gatewayName}] = evidence
+		// Name-match fallback without targetRef is kept only for public
+		// detection so we never miss a positive; it is never used to infer an
+		// internal negative.
+		if reach == routePublic {
+			evidence := fmt.Sprintf("AWS Gateway %s/%s LoadBalancerConfiguration scheme is %s", object.GetNamespace(), object.GetName(), schemeWord)
+			record(serviceKey{namespace: object.GetNamespace(), name: object.GetName()}, awsGatewayLBInfo{
+				reachability: reach,
+				explicit:     false,
+				evidence:     evidence,
+			})
+		}
 	}
 
 	for _, object := range objects {
@@ -749,11 +1048,40 @@ func indexAWSGatewayLoadBalancers(objects []unstructured.Unstructured) map[servi
 			configNamespace = object.GetNamespace()
 		}
 		configKey := serviceKey{namespace: configNamespace, name: configName}
-		if _, ok := internetFacingConfigs[configKey]; !ok {
+		reach, ok := configSchemes[configKey]
+		if !ok {
 			continue
 		}
-		evidence := fmt.Sprintf("AWS Gateway %s/%s references LoadBalancerConfiguration %s/%s with scheme internet-facing", object.GetNamespace(), object.GetName(), configNamespace, configName)
-		index[serviceKey{namespace: object.GetNamespace(), name: object.GetName()}] = evidence
+		configExplicitlyBound[configKey] = true
+		schemeWord := "internal"
+		if reach == routePublic {
+			schemeWord = "internet-facing"
+		}
+		evidence := fmt.Sprintf("AWS Gateway %s/%s references LoadBalancerConfiguration %s/%s with scheme %s", object.GetNamespace(), object.GetName(), configNamespace, configName, schemeWord)
+		record(serviceKey{namespace: object.GetNamespace(), name: object.GetName()}, awsGatewayLBInfo{
+			reachability: reach,
+			explicit:     true,
+			evidence:     evidence,
+		})
+	}
+
+	// If any internet-facing LoadBalancerConfiguration is not explicitly bound
+	// to a Gateway (for example, referenced by a GatewayClass parametersRef),
+	// GatewayClass merging could override a Gateway-level internal scheme. Drop
+	// internal verdicts so those Gateways stay conservatively unassessed.
+	hasUnboundInternetFacing := false
+	for configKey, reach := range configSchemes {
+		if reach == routePublic && !configExplicitlyBound[configKey] {
+			hasUnboundInternetFacing = true
+			break
+		}
+	}
+	if hasUnboundInternetFacing {
+		for gwKey, info := range index {
+			if info.reachability == routeInternal {
+				delete(index, gwKey)
+			}
+		}
 	}
 
 	return index
@@ -904,6 +1232,13 @@ type referenceGrantTo struct {
 	name  string
 }
 
+func isGatewayParentRef(parent objectRef) bool {
+	if parent.group != "" && parent.group != "gateway.networking.k8s.io" {
+		return false
+	}
+	return parent.kind == "" || parent.kind == "Gateway"
+}
+
 func routeParentRefs(route unstructured.Unstructured) []objectRef {
 	refs, _, _ := unstructured.NestedSlice(route.Object, "spec", "parentRefs")
 	result := make([]objectRef, 0, len(refs))
@@ -917,16 +1252,9 @@ func routeParentRefs(route unstructured.Unstructured) []objectRef {
 			continue
 		}
 		namespace, _ := ref["namespace"].(string)
-		result = append(result, objectRef{namespace: namespace, name: name})
-	}
-	return result
-}
-
-func routeBackendRefs(route unstructured.Unstructured) []objectRef {
-	infos := routeBackendRoutes(route)
-	result := make([]objectRef, 0, len(infos))
-	for _, info := range infos {
-		result = append(result, info.ref)
+		group, _ := ref["group"].(string)
+		kind, _ := ref["kind"].(string)
+		result = append(result, objectRef{namespace: namespace, name: name, group: group, kind: kind})
 	}
 	return result
 }
@@ -1452,19 +1780,23 @@ func applyWorkloadExposure(result map[model.ResourceRef]model.Exposure, resource
 // nodes having public IPs and permissive firewall/security-group rules, which is
 // not determinable from the cluster -- so it is deliberately NOT counted as
 // internet-reachable (it does not inflate IRV or the remediation deadline).
-func analyzeServiceExposure(services []corev1.Service, declared bool, negativeOverrides map[string]struct{}) []serviceExposure {
-	var exposures []serviceExposure
+func analyzeServiceExposure(services []corev1.Service, declared bool, negativeOverrides map[string]struct{}) routeAnalysis {
+	out := routeAnalysis{}
 	for _, svc := range services {
+		key := serviceKey{namespace: svc.Namespace, name: svc.Name}
 		// An explicit operator label on the Service wins over type-based inference (and
 		// over nodePortReachableLabel): it covers ingress controller pods or standalone-NEG
 		// apps whose external LB is provisioned outside the cluster.
 		if ex, ok := serviceLabelExposure(svc); ok {
-			exposures = append(exposures, ex)
+			out.exposures = append(out.exposures, ex)
 			continue
+		}
+		if len(svc.Spec.ExternalIPs) > 0 {
+			out.markUnresolved(key)
 		}
 		serviceID := svc.Namespace + "/" + svc.Name
 		if _, ok := negativeOverrides[serviceID]; ok {
-			exposures = append(exposures, serviceExposure{
+			overrideEx := serviceExposure{
 				serviceNamespace: svc.Namespace,
 				serviceName:      svc.Name,
 				exposure: model.Exposure{
@@ -1476,15 +1808,44 @@ func analyzeServiceExposure(services []corev1.Service, declared bool, negativeOv
 						"Service %s declared not internet-reachable by cluster ConfigMap %s",
 						serviceID, ConfigKeyNotInternetAccessibleServices)},
 				},
-			})
+			}
+			out.exposures = append(out.exposures, overrideEx)
+			if out.serviceNegativeOverrides == nil {
+				out.serviceNegativeOverrides = map[serviceKey]serviceExposure{}
+			}
+			out.serviceNegativeOverrides[key] = overrideEx
 			continue
+		}
+		if serviceHasStandaloneNEG(svc) {
+			out.markUnresolved(key)
 		}
 		switch svc.Spec.Type {
 		case corev1.ServiceTypeLoadBalancer:
 			if !declared && !serviceHasLoadBalancerAddress(svc) {
+				out.markUnresolved(key)
 				continue // load balancer not provisioned yet
 			}
-			if internal, _ := serviceInternalLB(svc); internal {
+			if internal, reason := serviceInternalLB(svc); internal {
+				if !declared && !internalLBStatusCorroborates(svc) {
+					out.markUnresolved(key)
+					continue
+				}
+				out.internalCandidates = append(out.internalCandidates, serviceExposure{
+					serviceNamespace: svc.Namespace,
+					serviceName:      svc.Name,
+					exposure: model.Exposure{
+						InternetAccessible: false,
+						AssessmentStatus:   "assessed",
+						AssessmentBasis:    "observed",
+						Provider:           lbProvider(svc),
+						RouteKind:          "Service/LoadBalancer",
+						RouteName:          svc.Name,
+						Routes:             serviceRouteMetadata(svc, "Service/LoadBalancer"),
+						Evidence: []string{fmt.Sprintf(
+							"Service %s/%s is type=LoadBalancer (%s)",
+							svc.Namespace, svc.Name, reason)},
+					},
+				})
 				continue // internal-scheme load balancer is not internet-reachable
 			}
 			evidence := fmt.Sprintf(
@@ -1495,7 +1856,7 @@ func analyzeServiceExposure(services []corev1.Service, declared bool, negativeOv
 					"Service %s/%s declares type=LoadBalancer without an internal-scheme annotation; it is intended to expose the pods it selects",
 					svc.Namespace, svc.Name)
 			}
-			exposures = append(exposures, serviceExposure{
+			out.exposures = append(out.exposures, serviceExposure{
 				serviceNamespace: svc.Namespace,
 				serviceName:      svc.Name,
 				exposure: model.Exposure{
@@ -1508,10 +1869,59 @@ func analyzeServiceExposure(services []corev1.Service, declared bool, negativeOv
 				},
 			})
 		case corev1.ServiceTypeNodePort:
-			exposures = append(exposures, nodePortExposure(svc))
+			out.exposures = append(out.exposures, nodePortExposure(svc))
 		}
 	}
-	return exposures
+	return out
+}
+
+// internalLBStatusCorroborates checks that every provisioned LoadBalancer
+// status ingress entry is consistent with an internal load balancer (a private
+// IP or an AWS internal-* hostname). This prevents an ignored cloud annotation
+// on an in-tree or third-party external LB from producing an observed negative.
+func internalLBStatusCorroborates(svc corev1.Service) bool {
+	if len(svc.Status.LoadBalancer.Ingress) == 0 {
+		return false
+	}
+	cgnat := netip.MustParsePrefix("100.64.0.0/10")
+	hasAddress := false
+	for _, ing := range svc.Status.LoadBalancer.Ingress {
+		if ipStr := strings.TrimSpace(ing.IP); ipStr != "" {
+			hasAddress = true
+			addr, err := netip.ParseAddr(ipStr)
+			if err != nil {
+				return false
+			}
+			addr = addr.Unmap()
+			if !addr.IsPrivate() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast() && !cgnat.Contains(addr) {
+				return false
+			}
+		}
+		if host := strings.ToLower(strings.TrimSpace(ing.Hostname)); host != "" {
+			hasAddress = true
+			if !strings.HasPrefix(host, "internal-") {
+				return false
+			}
+		}
+	}
+	return hasAddress
+}
+
+// serviceHasStandaloneNEG reports whether a Service declares a GKE standalone
+// NEG with exposed_ports, which can be attached to an external load balancer
+// provisioned outside Kubernetes.
+func serviceHasStandaloneNEG(svc corev1.Service) bool {
+	raw := strings.TrimSpace(svc.Annotations["cloud.google.com/neg"])
+	if raw == "" {
+		return false
+	}
+	var parsed struct {
+		ExposedPorts map[string]any `json:"exposed_ports"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return false
+	}
+	return len(parsed.ExposedPorts) > 0
 }
 
 // nodePortReachableLabel lets an operator declare whether a NodePort Service is

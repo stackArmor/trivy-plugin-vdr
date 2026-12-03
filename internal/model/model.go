@@ -152,8 +152,9 @@ type ResourceInventory struct {
 	// at inventory time.
 	JobCompleted          bool              `json:"jobCompleted,omitempty"`
 	ClassificationSources map[string]string `json:"-"`
-	// DirectNodeAccess prevents Service-only analysis from asserting a negative
-	// for hostNetwork/hostPort workloads; collected from the pod spec.
+	// DirectNodeAccess indicates the pod spec uses hostNetwork or hostPort;
+	// Service/Ingress-only analysis will not assert a negative unless cluster
+	// Nodes are also observed with no NodeExternalIP addresses.
 	DirectNodeAccess bool              `json:"-"`
 	Resource         ResourceRef       `json:"resource"`
 	Labels           map[string]string `json:"labels,omitempty"`
