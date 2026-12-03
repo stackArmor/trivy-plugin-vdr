@@ -19,6 +19,7 @@ const (
 	SourceK8sCompliance = "k8s-compliance"
 	SourceCloudRun      = "cloudrun"
 	SourceECS           = "ecs"
+	SourceLambda        = "lambda"
 	SourceImage         = "image"
 	SourceHelm          = "helm"
 	SourceSwarm         = "swarm"
@@ -223,7 +224,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 		printHelp(fs, helpSource)
 	}
 	fs.StringVar(&cfg.Project, "project", cfg.Project, "Google Cloud project for cloudrun source")
-	fs.Var(&regions, "region", "cloud region for cloudrun or ecs source; may be repeated")
+	fs.Var(&regions, "region", "cloud region to scan; may be repeated for Cloud Run, ECS, and Lambda")
 	fs.Var(&namespaces, "namespace", "Kubernetes namespace to scan; may be repeated")
 	fs.Var(&namespaces, "n", "alias for --namespace")
 	fs.Var(&excludeNamespaces, "exclude-namespace", "Kubernetes namespace to exclude from scan; may be repeated or comma-separated")
@@ -248,7 +249,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	fs.IntVar(&cfg.CacheMinFreePercent, "cache-min-free-percent", cfg.CacheMinFreePercent, "minimum free disk percentage before auto cache cleanup")
 	fs.StringVar(&cfg.HTMLOutput, "html-output", cfg.HTMLOutput, "write optional standalone HTML report to file")
 	fs.StringVar(&cfg.HTMLTemplate, "html-template", cfg.HTMLTemplate, "custom HTML report template path")
-	fs.StringVar(&cfg.CloudConfig, "cloud-config", cfg.CloudConfig, "optional vdr-cloud.yaml for standalone local or CI/CD ECS/Cloud Run scans; not required for stackArmor-managed scans, where the platform automatically associates cloud policy and recalculates scores")
+	fs.StringVar(&cfg.CloudConfig, "cloud-config", cfg.CloudConfig, "optional vdr-cloud.yaml for standalone local or CI/CD cloud scans; for stackArmor-managed scans, TSW associates cloud policy and recalculates scores downstream")
 	fs.StringVar(&cfg.ScoringConfig, "scoring-config", cfg.ScoringConfig, "optional FedRAMP PAIN scoring config (YAML or JSON); built-in defaults are used when omitted")
 	fs.StringVar(&cfg.SecurityRequirementsCeiling, "security-requirements-ceiling", cfg.SecurityRequirementsCeiling, "optional system-and-agency CR/IR/AR ceiling for security-impact-profile PAIN scoring: a vector (for example cr-m_ir-m_ar-l), or configmap to apply the vdr-fedramp ConfigMap's securityRequirementsCeiling; the ConfigMap value is ignored unless configmap is passed")
 	fs.StringVar(&cfg.MinSeverity, "min-severity", cfg.MinSeverity, "minimum severity")
@@ -264,7 +265,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	fs.BoolVar(&cfg.NoECRAuth, "no-ecr-auth", cfg.NoECRAuth, "skip aws CLI authentication for ECR images")
 	fs.StringVar(&cfg.ContextName, "context-name", cfg.ContextName, "identity recorded as the report context; defaults to the kubeconfig current-context, or a value derived from the API server host when running in-cluster")
 	fs.StringVar(&cfg.GCPImpersonateServiceAccount, "gcp-impersonate-service-account", cfg.GCPImpersonateServiceAccount, "Google service account email to impersonate for Cloud Run metadata and GAR/GCR auth")
-	fs.StringVar(&cfg.AWSRoleARN, "aws-role-arn", cfg.AWSRoleARN, "AWS role ARN to assume for every AWS call (ECS, EC2, SSM, ECR auth)")
+	fs.StringVar(&cfg.AWSRoleARN, "aws-role-arn", cfg.AWSRoleARN, "AWS role ARN to assume for every AWS call (ECS, Lambda, EC2, SSM, ECR auth)")
 	fs.StringVar(&cfg.AWSProfile, "aws-profile", cfg.AWSProfile, "AWS shared-config profile for base credentials (default: AWS_PROFILE or the SDK default chain)")
 	fs.BoolVar(&cfg.OCIVEXIncluded, "oci-vex-included", cfg.OCIVEXIncluded, "include OCI VEX attestations from image registries")
 	fs.BoolVar(&cfg.OCIVEXIncluded, "O", cfg.OCIVEXIncluded, "alias for --oci-vex-included")
@@ -300,10 +301,10 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	source := fs.Arg(0)
 	cfg.Source = source
 	if source == "" {
-		return Config{}, errors.New("source is required; expected one of: k8s, k8s-compliance, cloudrun, ecs, image, helm, swarm")
+		return Config{}, errors.New("source is required; expected one of: k8s, k8s-compliance, cloudrun, ecs, lambda, image, helm, swarm")
 	}
-	if source != SourceK8s && source != SourceK8sCompliance && source != SourceCloudRun && source != SourceECS && source != SourceImage && source != SourceHelm && source != SourceSwarm {
-		return Config{}, fmt.Errorf("unknown source %q; expected one of: k8s, k8s-compliance, cloudrun, ecs, image, helm, swarm", source)
+	if source != SourceK8s && source != SourceK8sCompliance && source != SourceCloudRun && source != SourceECS && source != SourceLambda && source != SourceImage && source != SourceHelm && source != SourceSwarm {
+		return Config{}, fmt.Errorf("unknown source %q; expected one of: k8s, k8s-compliance, cloudrun, ecs, lambda, image, helm, swarm", source)
 	}
 	helpSource = source
 
@@ -444,7 +445,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 			return Config{}, errors.New("--reachability-only cannot be used with --include-chain-taxonomy")
 		}
 		if cfg.Source == SourceImage {
-			return Config{}, errors.New("--reachability-only is only valid for sources k8s, cloudrun, and ecs, not image")
+			return Config{}, errors.New("--reachability-only is not supported for source image")
 		}
 		cfg.View = ViewResources
 	}
@@ -453,7 +454,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 			return Config{}, errors.New("--scan-reachability-only cannot be used with --skip-exposure")
 		}
 		if cfg.Source == SourceImage {
-			return Config{}, errors.New("--scan-reachability-only is only valid for sources k8s, cloudrun, and ecs, not image")
+			return Config{}, errors.New("--scan-reachability-only is not supported for source image")
 		}
 		if htmlOutputSet || cfg.HTMLOutput != "" {
 			return Config{}, errors.New("--scan-reachability-only cannot be used with --html-output")
@@ -488,7 +489,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 			return Config{}, errors.New("--region is required for source cloudrun")
 		}
 	}
-	if cfg.Source == SourceECS {
+	if cfg.Source == SourceECS || cfg.Source == SourceLambda {
 		if namespaceSet {
 			return Config{}, errors.New("--namespace is only valid for source k8s")
 		}
@@ -504,7 +505,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 		if projectSet || strings.TrimSpace(cfg.Project) != "" {
 			return Config{}, errors.New("--project is only valid for source cloudrun")
 		}
-		if len(cfg.Regions) == 0 {
+		if cfg.Source == SourceECS && len(cfg.Regions) == 0 {
 			return Config{}, errors.New("--region is required for source ecs")
 		}
 	}
@@ -575,7 +576,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 			return Config{}, errors.New("--project is only valid for source cloudrun")
 		}
 		if regionSet || len(cfg.Regions) > 0 {
-			return Config{}, errors.New("--region is only valid for sources cloudrun and ecs")
+			return Config{}, errors.New("--region is not supported for source image")
 		}
 		if len(cfg.ImageRefs) == 0 {
 			return Config{}, errors.New("at least one image reference is required for source image")
@@ -595,7 +596,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 			return Config{}, errors.New("--project is only valid for source cloudrun")
 		}
 		if regionSet || len(cfg.Regions) > 0 {
-			return Config{}, errors.New("--region is only valid for sources cloudrun and ecs")
+			return Config{}, errors.New("--region is not supported for source helm")
 		}
 		if len(cfg.Namespaces) > 1 {
 			return Config{}, errors.New("source helm accepts at most one --namespace")
@@ -647,8 +648,8 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	if cfg.Source != SourceCloudRun && cloudRunSpecificFlag != "" {
 		return Config{}, fmt.Errorf("--%s is only valid for source cloudrun", cloudRunSpecificFlag)
 	}
-	if cfg.CloudConfig != "" && cfg.Source != SourceECS && cfg.Source != SourceCloudRun {
-		return Config{}, errors.New("--cloud-config is only valid for sources ecs and cloudrun")
+	if cfg.CloudConfig != "" && cfg.Source != SourceECS && cfg.Source != SourceCloudRun && cfg.Source != SourceLambda {
+		return Config{}, errors.New("--cloud-config is only valid for sources ecs, lambda, and cloudrun")
 	}
 	if len(cfg.Namespaces) > 0 && allNamespacesSet && cfg.AllNamespaces {
 		return Config{}, errors.New("cannot use --namespace with --all-namespaces")

@@ -77,6 +77,8 @@ func run(args []string) error {
 		return runCloudRun(context.Background(), cfg, logger, os.Stdout)
 	case config.SourceECS:
 		return runECS(context.Background(), cfg, logger, os.Stdout)
+	case config.SourceLambda:
+		return runLambda(context.Background(), cfg, logger, os.Stdout)
 	case config.SourceImage:
 		return runImage(context.Background(), cfg, logger, os.Stdout)
 	case config.SourceHelm:
@@ -768,14 +770,18 @@ func scanAndReport(ctx context.Context, cfg config.Config, logger *log.Logger, s
 	}
 	// Per-image failures are already logged inline as they occur (with full
 	// detail) by the scanner; here we only emit a concise aggregated summary.
-	failedImages := failedImageRefs(scanWarnings)
-	skippedImages := skippedImageRefs(scanWarnings)
+	failedImages := failedImageScans(scanWarnings)
+	skippedImages := skippedImageScans(scanWarnings)
 	scanFailures := len(failedImages)
 	if scanFailures > 0 {
 		logger.Warn("%d of %d images failed to scan:", scanFailures, len(inventory.Images))
 		for _, w := range scanWarnings {
 			if w.ImageRef != "" && !w.Skipped {
-				logger.Warn("  - %s", w.ImageRef)
+				if w.Platform != "" {
+					logger.Warn("  - %s (%s)", w.ImageRef, w.Platform)
+				} else {
+					logger.Warn("  - %s", w.ImageRef)
+				}
 			}
 		}
 	}
@@ -816,7 +822,7 @@ func scanAndReport(ctx context.Context, cfg config.Config, logger *log.Logger, s
 	return nil
 }
 
-func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger, stdout io.Writer, inventory *model.Inventory, findings []model.Finding, warnings []string, exposures map[model.ResourceRef]model.Exposure, failedImages, skippedImages []string) error {
+func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger, stdout io.Writer, inventory *model.Inventory, findings []model.Finding, warnings []string, exposures map[model.ResourceRef]model.Exposure, failedImages, skippedImages []model.FailedImageScan) error {
 	if cfg.Dedupe {
 		logger.Info("duplicate findings are merged by default since v2.0.0; pass --no-dedupe for the previous behavior")
 	}
@@ -881,8 +887,9 @@ func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger,
 		SuppressEnrichments:  cfg.ScanReachabilityOnly,
 		IncludeChainTaxonomy: cfg.IncludeChainTaxonomy,
 		Dedupe:               cfg.Dedupe,
-		FailedImages:         failedImages,
-		SkippedImages:        skippedImages,
+		FailedImageScans:     failedImages,
+		SkippedImageScans:    skippedImages,
+		ReachabilityOnly:     cfg.ReachabilityOnly,
 	})
 	if bundle := diagnostics.FromContext(ctx); bundle != nil {
 		bundle.AddJSON("scan/report.json", primary)
@@ -904,8 +911,9 @@ func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger,
 			SuppressEnrichments:  cfg.ScanReachabilityOnly,
 			IncludeChainTaxonomy: cfg.IncludeChainTaxonomy,
 			Dedupe:               cfg.Dedupe,
-			FailedImages:         failedImages,
-			SkippedImages:        skippedImages,
+			FailedImageScans:     failedImages,
+			SkippedImageScans:    skippedImages,
+			ReachabilityOnly:     cfg.ReachabilityOnly,
 		})
 		if err := writeHTMLReport(cfg.HTMLOutput, cfg.HTMLTemplate, htmlReport); err != nil {
 			return err
@@ -1056,7 +1064,30 @@ func warningText(warning scanner.Warning) string {
 	if warning.ImageRef == "" {
 		return warning.Message
 	}
+	if warning.Platform != "" {
+		return fmt.Sprintf("%s (%s): %s", warning.ImageRef, warning.Platform, warning.Message)
+	}
 	return fmt.Sprintf("%s: %s", warning.ImageRef, warning.Message)
+}
+
+func failedImageScans(warnings []scanner.Warning) []model.FailedImageScan {
+	var scans []model.FailedImageScan
+	for _, warning := range warnings {
+		if warning.ImageRef != "" && !warning.Skipped {
+			scans = append(scans, model.FailedImageScan{ImageRef: warning.ImageRef, Platform: warning.Platform})
+		}
+	}
+	return scans
+}
+
+func skippedImageScans(warnings []scanner.Warning) []model.FailedImageScan {
+	var scans []model.FailedImageScan
+	for _, warning := range warnings {
+		if warning.ImageRef != "" && warning.Skipped {
+			scans = append(scans, model.FailedImageScan{ImageRef: warning.ImageRef, Platform: warning.Platform})
+		}
+	}
+	return scans
 }
 
 // failedImageRefs returns the image refs of warnings that represent a failed

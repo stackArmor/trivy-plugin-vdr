@@ -52,6 +52,13 @@ type Options struct {
 	FailedImages []string
 	// SkippedImages lists missing manifests referenced only by completed Jobs.
 	SkippedImages []string
+	// FailedImageScans and SkippedImageScans carry platform-scoped image scan
+	// outcomes when an inventory scans the same image ref for multiple platforms.
+	FailedImageScans  []model.FailedImageScan
+	SkippedImageScans []model.FailedImageScan
+	// ReachabilityOnly suppresses Summary.ImageScans because Trivy image scans
+	// were skipped.
+	ReachabilityOnly bool
 }
 
 func Build(inventory *model.Inventory, findings []model.Finding, exposures map[model.ResourceRef]model.Exposure, options Options) model.Report {
@@ -119,7 +126,9 @@ func Build(inventory *model.Inventory, findings []model.Finding, exposures map[m
 	}
 	transitions := chainanalysis.FindReportTransitions(active, resourceReports, catalog)
 	summary := buildSummary(inventory, active, resourceReports)
-	summary.ImageScans = buildImageScanSummary(inventory, summary.Images, options.FailedImages, options.SkippedImages)
+	if !options.ReachabilityOnly {
+		summary.ImageScans = buildImageScanSummary(inventory, summary.Images, options.FailedImages, options.SkippedImages, options.FailedImageScans, options.SkippedImageScans)
+	}
 	chainanalysis.AddTransitionSummary(summary.ChainTaxonomy, transitions)
 	report := model.Report{
 		ReportSchemaVersion: ReportSchemaVersion,
@@ -167,14 +176,15 @@ func assetFacts(reports []model.ResourceReport) []model.AssetFacts {
 	for i := range reports {
 		report := reports[i]
 		facts = append(facts, model.AssetFacts{
-			Resource:       report.Resource,
-			Cloud:          report.Cloud,
-			Images:         report.Images,
-			Exposure:       report.Exposure,
-			Runtime:        report.Runtime,
-			Classification: report.Classification,
-			Labels:         report.Labels,
-			Posture:        report.Posture,
+			Resource:         report.Resource,
+			Cloud:            report.Cloud,
+			Images:           report.Images,
+			Exposure:         report.Exposure,
+			Runtime:          report.Runtime,
+			ProviderMetadata: report.ProviderMetadata,
+			Classification:   report.Classification,
+			Labels:           report.Labels,
+			Posture:          report.Posture,
 		})
 	}
 	return facts
@@ -243,6 +253,7 @@ func workloadLabelKey(ref model.ResourceRef) string {
 func scoreAsset(sc *scoring.Config, idx, nsLabels map[string]map[string]string, ref model.ResourceRef, finding model.Finding, internetReachable bool) (*model.Pain, *model.Remediation) {
 	res := sc.Score(scoring.Input{
 		ClassificationSources: idx["policy\x00"+workloadLabelKey(ref)],
+		Provider:              ref.Provider,
 		CVSSVector:            finding.CVSSVector,
 		Severity:              finding.Severity,
 		Namespace:             ref.Namespace,
@@ -703,30 +714,40 @@ func buildSummary(inventory *model.Inventory, findings []model.Finding, resource
 // images. It returns nil when there is nothing to report (no images and no
 // failures), so an image-less scan (e.g. classification-only Kubernetes
 // compliance runs) does not emit a misleading zero-image summary.
-func buildImageScanSummary(inventory *model.Inventory, total int, failedImages, skippedImages []string) *model.ImageScanSummary {
-	if total == 0 && len(failedImages) == 0 && len(skippedImages) == 0 {
+func buildImageScanSummary(inventory *model.Inventory, total int, failedImages, skippedImages []string, failedScans, skippedScans []model.FailedImageScan) *model.ImageScanSummary {
+	failedInputs := mergeImageScanOutcomes(failedImages, failedScans)
+	skippedInputs := mergeImageScanOutcomes(skippedImages, skippedScans)
+	if total == 0 && len(failedInputs) == 0 && len(skippedInputs) == 0 {
 		return nil
 	}
-	refs := append([]string(nil), failedImages...)
-	sort.Strings(refs)
-	imageResources := indexImageResources(inventory)
-	failed := make([]model.FailedImageScan, 0, len(refs))
-	for _, ref := range refs {
+	byKey, byRef := indexImageResources(inventory)
+	resolveResources := func(entry model.FailedImageScan) []string {
+		if len(entry.AffectedResources) > 0 {
+			return append([]string(nil), entry.AffectedResources...)
+		}
+		refs := byKey[imageResourceKey{imageRef: entry.ImageRef, platform: entry.Platform}]
+		if len(refs) == 0 && entry.Platform == "" {
+			refs = byRef[entry.ImageRef]
+		}
+		return dottedResourceLabels(refs)
+	}
+	failed := make([]model.FailedImageScan, 0, len(failedInputs))
+	for _, entry := range failedInputs {
 		failed = append(failed, model.FailedImageScan{
-			ImageRef:          ref,
-			AffectedResources: dottedResourceLabels(imageResources[ref]),
+			ImageRef:          entry.ImageRef,
+			Platform:          entry.Platform,
+			AffectedResources: resolveResources(entry),
 		})
 	}
-	skippedImages = append([]string(nil), skippedImages...)
-	sort.Strings(skippedImages)
 	var skipped []model.FailedImageScan
-	for _, ref := range skippedImages {
+	for _, entry := range skippedInputs {
 		skipped = append(skipped, model.FailedImageScan{
-			ImageRef:          ref,
-			AffectedResources: dottedResourceLabels(imageResources[ref]),
+			ImageRef:          entry.ImageRef,
+			Platform:          entry.Platform,
+			AffectedResources: resolveResources(entry),
 		})
 	}
-	succeeded := total - len(refs) - len(skipped)
+	succeeded := total - len(failed) - len(skipped)
 	var percent float64
 	if total > 0 {
 		percent = math.Round(float64(succeeded)/float64(total)*10000) / 100
@@ -734,7 +755,7 @@ func buildImageScanSummary(inventory *model.Inventory, total int, failedImages, 
 	return &model.ImageScanSummary{
 		Total:            total,
 		Succeeded:        succeeded,
-		Failed:           len(refs),
+		Failed:           len(failed),
 		SucceededPercent: percent,
 		FailedImages:     failed,
 		Skipped:          len(skipped),
@@ -742,28 +763,56 @@ func buildImageScanSummary(inventory *model.Inventory, total int, failedImages, 
 	}
 }
 
-// indexImageResources maps each inventory image ref to the resources that
-// reference it.
-func indexImageResources(inventory *model.Inventory) map[string][]model.ResourceRef {
-	index := map[string][]model.ResourceRef{}
+func mergeImageScanOutcomes(refs []string, scans []model.FailedImageScan) []model.FailedImageScan {
+	merged := make([]model.FailedImageScan, 0, len(refs)+len(scans))
+	for _, ref := range refs {
+		merged = append(merged, model.FailedImageScan{ImageRef: ref})
+	}
+	merged = append(merged, scans...)
+	sort.Slice(merged, func(i, j int) bool {
+		if merged[i].ImageRef != merged[j].ImageRef {
+			return merged[i].ImageRef < merged[j].ImageRef
+		}
+		return merged[i].Platform < merged[j].Platform
+	})
+	return merged
+}
+
+type imageResourceKey struct {
+	imageRef string
+	platform string
+}
+
+// indexImageResources maps each inventory (imageRef, platform) pair — and each
+// imageRef across all platforms — to the resources that reference it.
+func indexImageResources(inventory *model.Inventory) (map[imageResourceKey][]model.ResourceRef, map[string][]model.ResourceRef) {
+	byKey := map[imageResourceKey][]model.ResourceRef{}
+	byRef := map[string][]model.ResourceRef{}
 	if inventory == nil {
-		return index
+		return byKey, byRef
 	}
 	for _, image := range inventory.Images {
-		index[image.ImageRef] = image.Resources
+		key := imageResourceKey{imageRef: image.ImageRef, platform: image.Platform}
+		byKey[key] = append(byKey[key], image.Resources...)
+		byRef[image.ImageRef] = append(byRef[image.ImageRef], image.Resources...)
 	}
-	return index
+	return byKey, byRef
 }
 
 // dottedResourceLabels renders each resource as
 // "namespace.resourceType.name.containerType.name", substituting the
-// project/region scope for namespace on non-Kubernetes resources.
+// project/region scope for namespace on non-Kubernetes resources. Lambda
+// uses the version ARN identity expected by the TSW importer.
 func dottedResourceLabels(refs []model.ResourceRef) []string {
 	if len(refs) == 0 {
 		return nil
 	}
 	values := make([]string, 0, len(refs))
 	for _, ref := range refs {
+		if ref.Provider == "aws-lambda" && ref.CanonicalID != "" {
+			values = append(values, "lambda:"+ref.CanonicalID)
+			continue
+		}
 		parts := []string{resourceScope(ref), ref.Kind, ref.Name}
 		if ref.ContainerType != "" || ref.ContainerName != "" {
 			parts = append(parts, ref.ContainerType, ref.ContainerName)
@@ -1326,7 +1375,7 @@ func formatResourceImages(images []model.ContainerImage) string {
 }
 
 func formatExposure(exposure *model.Exposure) string {
-	if exposure == nil {
+	if exposure == nil || exposure.AssessmentStatus == "unassessed" {
 		return "unknown"
 	}
 	if exposure.InternetAccessible {
@@ -1359,7 +1408,7 @@ func resourceScope(ref model.ResourceRef) string {
 	if ref.Project != "" {
 		return ref.Project
 	}
-	return ""
+	return ref.Region
 }
 
 func resourceSortKey(ref model.ResourceRef) string {

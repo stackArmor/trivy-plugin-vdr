@@ -256,6 +256,8 @@
         resource: [ref.kind, ref.name, ref.containerName].filter(Boolean).join("/"),
         image: finding.imageRef || images.map(image => image.imageRef).filter(Boolean).join(","),
         exposed: !!(scopedRemediation && scopedRemediation.irv),
+        exposure: exposure || null,
+        exposureStatus: (exposure && exposure.assessmentStatus) || "",
         exposureKind: (exposure && exposure.routeKind) || "",
         exposureEvidence: (exposure && Array.isArray(exposure.evidence)) ? exposure.evidence : [],
         security: securitySummary(images),
@@ -780,7 +782,7 @@
       tbody.textContent = "";
       filtered.forEach(row => {
         const tr = document.createElement("tr");
-        const exposureLabel = row.exposed ? "yes" : (row.exposureKind === "Service/NodePort" ? "nodeport" : "no");
+        const exposureLabel = row.exposed ? "yes" : (row.exposureStatus === "unassessed" ? "unknown" : (row.exposureKind === "Service/NodePort" ? "nodeport" : "no"));
         const cells = [
           { key: "id", value: row.id },
           { key: "severity", value: row.severity },
@@ -837,6 +839,8 @@
           } else if (cell.key === "image") {
             td.className = "image-cell";
             td.title = String(value || "");
+          } else if (cell.key === "exposed" && row.exposureStatus === "unassessed") {
+            td.title = row.exposureEvidence.join("\n") || "Internet reachability was not assessed for this asset.";
           } else if (cell.key === "exposed" && row.exposureKind === "Service/NodePort") {
             td.title = row.exposureEvidence.join("\n") ||
               "NodePort service; node-IP reachability unverified. Set vdr.fedramp.io/internet-reachable-nodePort: true|false on the Service.";

@@ -160,6 +160,7 @@ type Config struct {
 // Input describes one finding-on-asset to be scored.
 type Input struct {
 	ClassificationSources map[string]string
+	Provider              string // workload platform (e.g. "aws-lambda", "gcp-cloud-run")
 	CVSSVector            string
 	Severity              string
 	Namespace             string
@@ -612,7 +613,7 @@ func (c *Config) Score(in Input) Result {
 	column := remediationColumn(lev, irv)
 	days, label := remediationDeadline(class, tier, column)
 
-	if isCloudFunctionWorkload(in.WorkloadKind, in.Labels) {
+	if isCloudFunctionWorkload(in.Provider, in.WorkloadKind, in.Labels) {
 		tier = "N2"
 		word = "Narrow"
 		column = "NLEV"
@@ -779,8 +780,12 @@ func (c *Config) resolveClass(labels, nsLabels map[string]string) (string, strin
 	return "B", "builtin"
 }
 
-func isCloudFunctionWorkload(kind string, labels map[string]string) bool {
-	if strings.EqualFold(kind, "Function") || strings.EqualFold(kind, "cloudfunction") || strings.EqualFold(kind, "cloudfunctions") {
+func isCloudFunctionWorkload(provider, kind string, labels map[string]string) bool {
+	if provider == "aws-lambda" {
+		return false
+	}
+	if (provider == "" || provider == "gcp-cloud-run") &&
+		(strings.EqualFold(kind, "Function") || strings.EqualFold(kind, "cloudfunction") || strings.EqualFold(kind, "cloudfunctions")) {
 		return true
 	}
 	if labels != nil {

@@ -394,6 +394,9 @@ func TestRunSwarmReachabilityOnlyWritesInventory(t *testing.T) {
 	if len(report.Resources) != 6 {
 		t.Fatalf("resources = %d, want 6", len(report.Resources))
 	}
+	if report.Summary.ImageScans != nil {
+		t.Fatalf("Summary.ImageScans = %+v, want nil in reachability-only mode", report.Summary.ImageScans)
+	}
 	for _, resource := range report.Resources {
 		if resource.Resource.Provider != "docker-swarm" {
 			t.Fatalf("resource provider = %q", resource.Resource.Provider)

@@ -1,6 +1,6 @@
 # vdr
 
-`vdr` is a Trivy plugin for vulnerability detection and response workflows. It can inventory Kubernetes workloads from the current Kubernetes context or rendered Helm charts, Google Cloud Run services and jobs from a Google Cloud project, or AWS ECS task definitions from selected regions, scan each unique full image reference once, and report findings back against the resources and containers that use each image. It can also scan standalone image references directly. A separate `k8s-compliance` source runs Trivy's built-in Kubernetes misconfiguration and RBAC rules without changing the vulnerability-report schema.
+`vdr` is a Trivy plugin for vulnerability detection and response workflows. It inventories Kubernetes workloads from the current Kubernetes context or rendered Helm charts, Google Cloud Run services and jobs from a Google Cloud project, and AWS ECS task definitions and Lambda container functions. It scans each unique full image reference once and reports findings against every resource that uses the image. It can also scan standalone image references directly. A separate `k8s-compliance` source runs Trivy's built-in Kubernetes misconfiguration and RBAC rules without changing the vulnerability-report schema.
 
 The Kubernetes source collects workload image inventory, scans each unique image with Trivy, enriches CVEs with EPSS and CISA Vulnrichment data, analyzes public ingress/gateway exposure, and emits JSON, table, and optional standalone HTML reports. The Helm source applies the same pipeline to rendered deployment intent. The Cloud Run source collects every container image used by Cloud Run services and jobs in the selected regions, analyzes service reachability through Cloud Run IAM/ingress and external load balancers/IAP, and emits the same report shapes. The ECS source inventories active task-definition revisions, records runtime and ECS security metadata, resolves ECR and repository credential auth for scans, and conservatively reports reachability only from collected runtime/exposure evidence. Use `--reachability-only` with Kubernetes, Helm, Cloud Run, or ECS to collect internet-reachability metadata without registry auth, Trivy scans, EPSS, or Vulnrichment enrichment. Use `--scan-reachability-only` to run vulnerability scans with internet reachability and asset classification, while omitting EPSS, Vulnrichment, PAIN, and remediation scoring from the final JSON or table output.
 
@@ -11,6 +11,7 @@ The Kubernetes source collects workload image inventory, scans each unique image
 - Separate Kubernetes compliance source named `k8s-compliance`, with a dedicated versioned JSON contract and Trivy-style table output by default.
 - Google Cloud Run source subcommand named `cloudrun`.
 - AWS ECS source subcommand named `ecs`.
+- AWS Lambda container image source subcommand named `lambda`.
 - Standalone image source subcommand named `image`.
 - Helm source subcommand named `helm`, supporting local charts, configured repository references, direct repository URLs, and OCI charts.
 - Ordered Helm values files with Helm-compatible rightmost-file precedence, plus an optional independently rendered Ingress, ingress-controller, or Gateway API chart.
@@ -67,6 +68,8 @@ trivy vdr cloudrun --project my-gcp-project --region us-east4 --reachability-onl
 trivy vdr cloudrun --project my-gcp-project --region us-east4 --scan-reachability-only --output vdr-cloudrun-scan-reachability.json
 trivy vdr ecs --region us-east-1 --region us-gov-west-1 --output vdr-ecs.json
 trivy vdr ecs --region us-east-1 --view resources --reachability-only --output vdr-ecs-reachability.json
+trivy vdr lambda --aws-profile production --output vdr-lambda.json
+trivy vdr lambda --region us-east-1 --region us-west-2 --reachability-only
 trivy vdr image gcr.io/my-gcp-project/app:v1
 trivy vdr image --parallel-scans 2 gcr.io/my-gcp-project/app:v1 nginx:1.25
 trivy vdr helm ./charts/app -f values/base.yaml -f values/prod.yaml --format json
@@ -111,6 +114,20 @@ manages their runtime image.
 - When functions are excluded, the report records a warning naming how many were
   skipped, so the omission stays visible in the evidence.
 - `--include-functions` is only valid for the `cloudrun` source.
+
+## AWS Lambda container functions
+
+`trivy vdr lambda` inventories `$LATEST` and published versions with AWS `PackageType: Image`. ZIP and inline-code functions are excluded and counted only in the informational log. The separate AWS Lambda MicroVMs service is outside this source. Lambda Managed Instances functions qualify when their deployment package is an image.
+
+By default, the scan discovers enabled regions in the selected AWS account using the region in the AWS profile or `AWS_REGION`. Repeat `--region` to select regions explicitly. `--aws-profile` and `--aws-role-arn` also apply to ECR authentication. Trivy scans the digest Lambda resolved when the function was deployed, once per unique ECR repository and digest, with up to five concurrent image scans by default. Findings are attributed to every inventoried version using the image. If a region or image cannot be inventoried, the command reports the collected results and exits nonzero.
+
+VDR marks a function version internet reachable when a public Lambda Function URL or a deployed public API Gateway REST or HTTP route targets it. It resolves stage variables and Lambda aliases, including versions with a positive alias weight. It uses the public default endpoint or a public custom domain API mapping when the default endpoint is disabled. A route can be internet reachable and still require authorization. The JSON report records the endpoint and Lambda target as observed configuration evidence.
+
+Route discovery does not invoke endpoints or verify custom DNS, effective Lambda invoke permissions, or WAF rules. It leaves REST APIs with resource policies, WebSocket APIs, distinct canary deployments, custom domain routing rules, and load balancers unevaluated. Missing access to optional reachability APIs is logged at INFO and does not fail the scan. Image pulls and scans still count as failures if they cannot complete. Use `--reachability-only` to collect this evidence without pulling images, or `--skip-exposure` to skip endpoint reads. Managed TCS jobs use `--skip-exposure` because TSW decides Lambda reachability from its inventory and cloud policy.
+
+Set `vdr.fedramp.io/security-impact-profile` on the function to drive VDR asset scoring. Set `vdr.fedramp.io/internet-reachable` to `true` or `false` to declare reachability and include `vdr.fedramp.io/internet-reachable-justification` for a `false` declaration. An observed public route takes precedence over a negative declaration. With neither an observed route nor a valid declaration, reachability is unassessed. Standalone `--cloud-config` can match `AWS::Lambda::Function`.
+
+For downstream inventory association, both JSON views expose the unqualified function ARN as `resource.uid` and `providerMetadata["lambda.functionArn"]`. `resource.canonicalId` is the version ARN for published versions and the unqualified ARN for `$LATEST`. `providerMetadata["lambda.version"]`, `labels`, and `images` preserve the version, function tags, and scanned digest for the join.
 
 ## Kubernetes compliance scanning
 
@@ -387,6 +404,10 @@ Task-definition `repositoryCredentials` secret values are used only to build sca
 
 ECS resources include a `runtime` object in resource-view JSON. Runtime status is based on ECS service desired/running counts and currently observed running tasks. `defined_only` task definitions are not treated as internet-reachable by default.
 
+### AWS Lambda IAM
+
+Grant `lambda:ListFunctions`, `lambda:GetFunction`, and `lambda:ListTags` for inventory. Automatic region discovery also requires `ec2:DescribeRegions`. For exposure, grant `lambda:ListFunctionUrlConfigs`, `lambda:GetAlias`, and `apigateway:GET` on REST and HTTP API listings, stages and stage exports, and on custom domains and mappings where used. For ECR pulls, grant `ecr:GetAuthorizationToken` and repository access for `ecr:BatchGetImage` and `ecr:GetDownloadUrlForLayer`. `--reachability-only` skips registry authentication and image pulls.
+
 ## Enrichment cache
 
 EPSS and CISA Vulnrichment data are cached under `--cache-dir`. EPSS cache files are refreshed after 24 hours. Vulnrichment cache files are refreshed after 7 days.
@@ -416,7 +437,7 @@ Flags:
 - `--no-gcloud-auth` skips the `gcloud` token for GAR/GCR.
 - `--no-ecr-auth` skips the `aws` token for ECR.
 - `--gcp-impersonate-service-account <email>` uses an impersonated Google service account for Cloud Run metadata clients and adds `--impersonate-service-account` to GAR/GCR `gcloud` token fetches.
-- `--aws-role-arn <arn>` assumes the AWS role for every AWS call the plugin makes: ECS and EC2 APIs, SSM (swarm), and the `aws` CLI's ECR token fetch.
+- `--aws-role-arn <arn>` assumes the AWS role for every AWS call the plugin makes: ECS, Lambda, and EC2 APIs, SSM (swarm), and the `aws` CLI's ECR token fetch.
 - `--aws-profile <name>` selects the base credentials the role is assumed from (or used directly without a role). Without it the standard AWS chain applies: environment variables, `AWS_PROFILE`, web identity, container credentials (CodeBuild, ECS), then EC2 instance metadata.
 
 This adds one Kubernetes RBAC requirement beyond inventory collection: `get` on `secrets` in the scanned namespaces (see [Kubernetes RBAC](#kubernetes-rbac)). For Cloud Run and standalone image scans, no Kubernetes Secrets are read. The optional `gcloud` and `aws` CLIs must be installed and authenticated on the machine running the plugin.
@@ -495,7 +516,7 @@ VDR uses the image digest, platform, and layer reported by Trivy to analyze the 
 
 ## Image scanning and Trivy cache cleanup
 
-`vdr` scans each unique full image reference once and fans findings back out to every Kubernetes, Cloud Run, or standalone image resource that uses that image. Scan results are returned in deterministic image-reference order, independent of the order in which concurrent scans finish.
+`vdr` scans each unique full image reference once and fans findings back out to every resource that uses that image. Scan results are returned in deterministic image-reference order, independent of the order in which concurrent scans finish.
 
 Scan defaults:
 

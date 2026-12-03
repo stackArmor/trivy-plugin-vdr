@@ -444,6 +444,48 @@ func TestRenderCycloneDXValidJSON(t *testing.T) {
 	}
 }
 
+func TestToCycloneDXOmitsAssetInternetReachableWhenUnassessed(t *testing.T) {
+	const fnARN = "arn:aws:lambda:us-east-1:123456789012:function:payments"
+	rep := model.Report{
+		GeneratedAt: fixedTime(),
+		Resources: []model.ResourceReport{{
+			Resource: model.ResourceRef{
+				Provider:      "aws-lambda",
+				Kind:          "Function",
+				Region:        "us-east-1",
+				Name:          "payments",
+				UID:           fnARN,
+				CanonicalID:   fnARN,
+				ContainerName: "$LATEST",
+				ContainerType: "container",
+			},
+			Exposure: &model.Exposure{
+				Provider:           "aws-lambda",
+				InternetAccessible: false,
+				AssessmentStatus:   "unassessed",
+				Evidence:           []string{"No supported public API Gateway route, Function URL, or Lambda reachability tag"},
+			},
+			Findings: []model.Finding{{
+				ID:               "CVE-2026-0001",
+				PackageName:      "openssl",
+				InstalledVersion: "3.0.1",
+				Severity:         "HIGH",
+			}},
+		}},
+	}
+	doc := ToCycloneDX(rep)
+	if len(doc.Components) == 0 {
+		t.Fatalf("expected asset component in CycloneDX document")
+	}
+	props := propMap(doc.Components[0].Properties)
+	if val, ok := props["vdr:assetInternetReachable"]; ok {
+		t.Fatalf("unassessed exposure emitted vdr:assetInternetReachable=%q, want omitted", val)
+	}
+	if !strings.Contains(props["vdr:routeEvidence"], "No supported public API Gateway route") {
+		t.Fatalf("expected routeEvidence to remain present, got %q", props["vdr:routeEvidence"])
+	}
+}
+
 func findVuln(t *testing.T, doc cdxDocument, id string) cdxVulnerability {
 	t.Helper()
 	for _, v := range doc.Vulnerabilities {

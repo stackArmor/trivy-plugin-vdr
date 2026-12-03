@@ -47,6 +47,7 @@ Sources:
   k8s-compliance  Scan Kubernetes resources with Trivy's built-in compliance rules
   cloudrun  Scan Cloud Run services and jobs in a Google Cloud project
   ecs       Scan active AWS ECS task definitions
+  lambda    Scan container images deployed to AWS Lambda functions
   image     Scan one or more container image references
   helm      Render and scan a Helm chart without a live cluster
   swarm     Scan Docker Swarm services, collected from the manager node over SSM
@@ -61,6 +62,7 @@ Examples:
   vdr k8s-compliance --all-namespaces --format json --output compliance.json
   vdr cloudrun --project my-project --region us-east4 --reachability-only
   vdr ecs --region us-east-1 --region us-west-2 --output vdr-ecs.json
+  vdr lambda --region us-east-1 --output vdr-lambda.json
   vdr image nginx:1.25 ghcr.io/acme/api:v2
   vdr helm ./charts/app -f values/prod.yaml --format json
   vdr enrich-report --input vdr.json --output vdr-enriched.json
@@ -84,6 +86,8 @@ func sourceDescription(source string) string {
 		return "Inventory and scan Cloud Run services and jobs in selected regions; Cloud Run functions are excluded unless --include-functions is set."
 	case SourceECS:
 		return "Inventory and scan active AWS ECS task definitions in selected regions."
+	case SourceLambda:
+		return "Inventory and scan AWS Lambda function versions deployed as container images. Without --region, discover the account's enabled regions using the configured AWS region."
 	case SourceImage:
 		return "Scan one or more container image references directly."
 	case SourceHelm:
@@ -103,6 +107,8 @@ func sourceUsage(source string) string {
 		return "vdr cloudrun --project PROJECT --region REGION [flags]"
 	case SourceECS:
 		return "vdr ecs --region REGION [flags]"
+	case SourceLambda:
+		return "vdr lambda [--region REGION ...] [flags]"
 	case SourceImage:
 		return "vdr image [flags] IMAGE..."
 	case SourceHelm:
@@ -133,6 +139,9 @@ func sourceExamples(source string) string {
 		return `  vdr ecs --region us-east-1
   vdr ecs --region us-east-1 --region us-west-2 --output ecs.json
   vdr ecs --region us-gov-west-1 --scan-reachability-only --format table`
+	case SourceLambda:
+		return `  vdr lambda --aws-profile prod --output lambda.json
+  vdr lambda --region us-east-1 --region us-west-2 --reachability-only`
 	case SourceImage:
 		return `  vdr image nginx:1.25
   vdr image --parallel-scans 2 nginx:1.25 ghcr.io/acme/api:v2
@@ -162,6 +171,8 @@ func sourceHelpNote(source string) string {
 		return "Credentials are loaded automatically from rendered imagePullSecrets and the local Docker config."
 	case SourceECS:
 		return "Credentials are loaded automatically from ECS repository credentials, the local Docker config, and supported cloud CLIs."
+	case SourceLambda:
+		return "ECR credentials are loaded automatically from the local Docker config and AWS CLI."
 	case SourceCloudRun, SourceImage:
 		return "Credentials are loaded automatically from the local Docker config and supported cloud CLIs."
 	case SourceSwarm:
@@ -204,6 +215,11 @@ func sourceHelpSections(source string) []helpSection {
 			title: "ECS source",
 			flags: []string{"region", "cloud-config"},
 		})
+	case SourceLambda:
+		sections = append(sections, helpSection{
+			title: "Lambda source",
+			flags: []string{"region", "cloud-config"},
+		})
 	case SourceSwarm:
 		sections = append(sections, helpSection{
 			title: "Swarm source",
@@ -233,6 +249,10 @@ func sourceHelpSections(source string) []helpSection {
 		})
 	}
 
+	registryFlags := []string{"skip-registry-auth", "no-ecr-auth", "aws-role-arn", "aws-profile", "oci-vex-included", "vex-oci-registries"}
+	if source != SourceLambda {
+		registryFlags = []string{"skip-registry-auth", "no-gcloud-auth", "no-ecr-auth", "gcp-impersonate-service-account", "aws-role-arn", "aws-profile", "oci-vex-included", "vex-oci-registries"}
+	}
 	sections = append(sections,
 		helpSection{
 			title: "Vulnerability scanning",
@@ -244,7 +264,7 @@ func sourceHelpSections(source string) []helpSection {
 		},
 		helpSection{
 			title: "Registry authentication and VEX",
-			flags: []string{"skip-registry-auth", "no-gcloud-auth", "no-ecr-auth", "gcp-impersonate-service-account", "aws-role-arn", "aws-profile", "oci-vex-included", "vex-oci-registries"},
+			flags: registryFlags,
 		},
 		helpSection{
 			title: "Cache management",

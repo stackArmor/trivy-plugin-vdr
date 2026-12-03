@@ -36,6 +36,7 @@ type OptionRunner interface {
 
 type ScanImageOptions struct {
 	SkipDirs []string
+	Platform string
 }
 
 type CommandRunner interface {
@@ -236,6 +237,9 @@ func (r TrivyRunner) scanOnce(ctx context.Context, cacheDir, image string, timeo
 		args = append(args, "--skip-db-update", "--skip-java-db-update")
 	}
 	args = append(args, "--image-src", imageSrc, "--skip-version-check", "--format", "json", "--scanners", "vuln")
+	if options.Platform != "" {
+		args = append(args, "--platform", options.Platform)
+	}
 	seenDirs := make(map[string]bool)
 	for _, dir := range options.SkipDirs {
 		if dir == "" {
@@ -435,6 +439,7 @@ type Warning struct {
 	// Skipped marks an unavailable image used only by completed Jobs; it is not a scan failure.
 	Skipped  bool
 	ImageRef string
+	Platform string
 	Message  string
 }
 
@@ -458,7 +463,7 @@ func ScanInventory(ctx context.Context, inventory *model.Inventory, runner Runne
 	images := orderedInventoryImages(inventory)
 	var findings []model.Finding
 	for _, image := range images {
-		scanned, err := runner.ScanImage(ctx, image.ImageRef, timeout)
+		scanned, err := scanInventoryImage(ctx, runner, image, timeout)
 		if err != nil {
 			return nil, err
 		}
@@ -491,7 +496,10 @@ func ScanInventoryWithOptions(ctx context.Context, inventory *model.Inventory, r
 	}
 	images := orderedInventoryImages(inventory)
 	sort.SliceStable(images, func(i, j int) bool {
-		return images[i].ImageRef < images[j].ImageRef
+		if images[i].ImageRef != images[j].ImageRef {
+			return images[i].ImageRef < images[j].ImageRef
+		}
+		return images[i].Platform < images[j].Platform
 	})
 
 	parallelScans := options.ParallelScans
@@ -515,7 +523,8 @@ func ScanInventoryWithOptions(ctx context.Context, inventory *model.Inventory, r
 
 	scanIndex := func(index int) {
 		image := images[index]
-		options.Logger.Info("scanning %s", image.ImageRef)
+		label := imageScanLabel(image.ImageRef, image.Platform)
+		options.Logger.Info("scanning %s", label)
 		findings, err := scanInventoryImageWithRetry(ctx, runner, image, options.Timeout, retryDelays, options.Logger)
 		result := scanResult{findings: findings, err: err, completed: err == nil}
 		result.skipped = missingCompletedJobImage(err, image, completedJobs)
@@ -533,11 +542,11 @@ func ScanInventoryWithOptions(ctx context.Context, inventory *model.Inventory, r
 		// not cancel sibling scans or abort the run.
 		n := done.Add(1)
 		if result.skipped {
-			options.Logger.Warn("[%d/%d] %s: %s", n, total, image.ImageRef, skippedCompletedJobMessage)
+			options.Logger.Warn("[%d/%d] %s: %s", n, total, label, skippedCompletedJobMessage)
 		} else if err != nil {
-			options.Logger.Warn("[%d/%d] %s failed: %v", n, total, image.ImageRef, err)
+			options.Logger.Warn("[%d/%d] %s failed: %v", n, total, label, err)
 		} else {
-			options.Logger.Info("[%d/%d] %s: %d findings", n, total, image.ImageRef, len(findings))
+			options.Logger.Info("[%d/%d] %s: %d findings", n, total, label, len(findings))
 		}
 	}
 
@@ -603,6 +612,7 @@ func ScanInventoryWithOptions(ctx context.Context, inventory *model.Inventory, r
 			}
 			warnings = append(warnings, Warning{
 				ImageRef: images[index].ImageRef,
+				Platform: images[index].Platform,
 				Message:  message,
 				Skipped:  result.skipped,
 			})
@@ -674,23 +684,38 @@ type scanResult struct {
 type inventoryImage struct {
 	ImageRef        string
 	NormalizedImage string
+	Platform        string
 	Resources       []model.ResourceRef
 	SkipDirs        []string
 }
 
+type imageScanKey struct {
+	imageRef string
+	platform string
+}
+
+func imageScanLabel(imageRef, platform string) string {
+	if platform != "" {
+		return imageRef + " (" + platform + ")"
+	}
+	return imageRef
+}
+
 func orderedInventoryImages(inventory *model.Inventory) []inventoryImage {
-	seen := map[string]int{}
+	seen := map[imageScanKey]int{}
 	var images []inventoryImage
 	for _, image := range inventory.Images {
 		if image.ImageRef == "" {
 			continue
 		}
-		index, ok := seen[image.ImageRef]
+		key := imageScanKey{imageRef: image.ImageRef, platform: image.Platform}
+		index, ok := seen[key]
 		if !ok {
-			seen[image.ImageRef] = len(images)
+			seen[key] = len(images)
 			images = append(images, inventoryImage{
 				ImageRef:        image.ImageRef,
 				NormalizedImage: image.NormalizedImage,
+				Platform:        image.Platform,
 				Resources:       append([]model.ResourceRef(nil), image.Resources...),
 				SkipDirs:        append([]string(nil), image.SkipDirs...),
 			})
@@ -710,6 +735,7 @@ func scanInventoryImage(ctx context.Context, runner Runner, image inventoryImage
 	if optionRunner, ok := runner.(OptionRunner); ok {
 		return optionRunner.ScanImageWithOptions(ctx, image.ImageRef, timeout, ScanImageOptions{
 			SkipDirs: append([]string(nil), image.SkipDirs...),
+			Platform: image.Platform,
 		})
 	}
 	return runner.ScanImage(ctx, image.ImageRef, timeout)
