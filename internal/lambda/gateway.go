@@ -129,7 +129,7 @@ func integrationTarget(uri string) string {
 	if err != nil {
 		return ""
 	}
-	if id.Service == "apigateway" && strings.HasPrefix(id.Resource, "lambda:path/") {
+	if id.Service == "apigateway" && id.AccountID == "lambda" && strings.HasPrefix(id.Resource, "path/") {
 		_, target, ok := strings.Cut(id.Resource, "/2015-03-31/functions/")
 		if !ok || !strings.HasSuffix(target, "/invocations") {
 			return ""
@@ -144,7 +144,7 @@ func integrationTarget(uri string) string {
 
 type gatewayCollector struct {
 	cfg       aws.Config
-	functions map[string]bool
+	functions map[string]string // function ARN to the version invoked without a qualifier
 	versions  map[string]bool
 	observed  map[string]model.Exposure
 	aliases   map[string][]string
@@ -153,11 +153,16 @@ type gatewayCollector struct {
 
 func collectGatewayExposure(ctx context.Context, cfg aws.Config, inventory *model.Inventory) (map[string]model.Exposure, []string) {
 	c := gatewayCollector{
-		cfg: cfg, functions: map[string]bool{}, versions: map[string]bool{},
+		cfg: cfg, functions: map[string]string{}, versions: map[string]bool{},
 		observed: map[string]model.Exposure{}, aliases: map[string][]string{},
 	}
 	for _, resource := range inventory.Resources {
-		c.functions[resource.Resource.UID] = true
+		base := resource.Resource.UID
+		if resource.ProviderMetadata["lambda.managedInstances"] == "true" {
+			c.functions[base] = base + ":" + latestPublished
+		} else if c.functions[base] == "" {
+			c.functions[base] = base
+		}
 		c.versions[resource.Resource.CanonicalID] = true
 	}
 	for _, functionARN := range slices.Sorted(maps.Keys(c.functions)) {
@@ -201,10 +206,17 @@ func (c *gatewayCollector) targetVersions(ctx context.Context, target string) []
 	name, qualifier, _ := strings.Cut(strings.TrimPrefix(id.Resource, "function:"), ":")
 	id.Resource = "function:" + name
 	base := id.String()
-	if !c.functions[base] {
+	defaultVersion := c.functions[base]
+	if defaultVersion == "" {
 		return nil
 	}
-	if qualifier == "" || qualifier == latest {
+	if qualifier == "" {
+		return []string{defaultVersion}
+	}
+	if qualifier == latestPublished {
+		return []string{target}
+	}
+	if qualifier == latest {
 		return []string{base}
 	}
 	if _, err := strconv.ParseUint(qualifier, 10, 64); err == nil {
@@ -235,7 +247,11 @@ func (c *gatewayCollector) targetVersions(ctx context.Context, target string) []
 		}
 	}
 	if version := aws.ToString(alias.FunctionVersion); version != "" && additionalWeight < 1 {
-		versions = append(versions, base+":"+version)
+		if version == latest {
+			versions = append(versions, base)
+		} else {
+			versions = append(versions, base+":"+version)
+		}
 	}
 	c.aliases[target] = versions
 	return versions

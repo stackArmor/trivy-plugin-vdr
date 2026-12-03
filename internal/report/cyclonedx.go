@@ -331,7 +331,9 @@ func buildAssetComponent(id string, ref model.ResourceRef, cloud *model.Resource
 		add("vdr:cloudRegion", cloud.Region)
 	}
 	if exposure != nil {
-		add("vdr:assetInternetReachable", strconv.FormatBool(exposure.InternetAccessible))
+		if exposure.AssessmentStatus != "unassessed" {
+			add("vdr:assetInternetReachable", strconv.FormatBool(exposure.InternetAccessible))
+		}
 		if route, ok := backendRoute(exposure); ok {
 			add("vdr:exposedBackendProtocol", route.BackendProtocol)
 			add("vdr:exposedBackendProtocolVersion", route.BackendProtocolVersion)

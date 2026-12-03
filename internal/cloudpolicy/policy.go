@@ -129,7 +129,13 @@ func (v values) attribute(name string) string {
 }
 
 func labelValue(labels map[string]string, attribute string, gcp bool) (string, bool) {
-	suffix := map[string]string{"securityImpactProfile": "security-impact-profile", "class": "class", "multiAgency": "multi-agency", "internetReachable": "internet-reachable"}[attribute]
+	suffix := map[string]string{
+		"securityImpactProfile":          "security-impact-profile",
+		"class":                          "class",
+		"multiAgency":                    "multi-agency",
+		"internetReachable":              "internet-reachable",
+		"internetReachableJustification": "internet-reachable-justification",
+	}[attribute]
 	for _, key := range []string{"vdr.fedramp.io/" + suffix, "vdr_fedramp_io_" + strings.ReplaceAll(suffix, "-", "_")} {
 		if value, exists := labels[key]; exists {
 			if gcp && attribute == "securityImpactProfile" {
@@ -251,7 +257,7 @@ func Apply(filename string, inventory *model.Inventory, config *scoring.Config, 
 				sources[attribute] = "tag-override"
 				if attribute == "internetReachable" && isLambda {
 					resolved[attribute] = strings.ToLower(value)
-					justification = strings.TrimSpace(resource.Labels["vdr.fedramp.io/internet-reachable-justification"])
+					justification, _ = labelValue(resource.Labels, "internetReachableJustification", false)
 				}
 				continue
 			}
@@ -315,47 +321,99 @@ func Apply(filename string, inventory *model.Inventory, config *scoring.Config, 
 		resource.Labels[config.LabelKeys.SecurityImpactProfile] = resolved["securityImpactProfile"]
 		resource.Labels[config.LabelKeys.Class] = class
 		resource.Labels[config.LabelKeys.MultiAgency] = multi
-		resource.ClassificationSources = map[string]string{}
-		for key, source := range sources {
-			resource.ClassificationSources[key] = "cloudPolicy:" + source
-		}
 		reachable := resolved["internetReachable"]
 		unjustifiedLambdaTag := isLambda && reachable == "false" && sources["internetReachable"] == "tag-override" && justification == ""
-		if reachable != "" && !unjustifiedLambdaTag {
+		if unjustifiedLambdaTag {
+			delete(sources, "internetReachable")
+		} else if reachable != "" {
 			if reachable == "false" && sources["internetReachable"] != "tag-override" && strings.TrimSpace(justification) == "" {
 				return fmt.Errorf("internetReachable false requires internetReachableJustification")
 			}
 			if reachable != "true" && reachable != "false" {
 				return fmt.Errorf("invalid internetReachable value")
 			}
-			attest := func(asset model.ResourceRef) {
-				exposure := exposures[asset]
-				if isLambda && exposure.AssessmentBasis == "observed" && exposure.InternetAccessible {
-					return
+			observedPublicRoute := false
+			if isLambda {
+				if exp := exposures[ref]; exp.AssessmentBasis == "observed" && exp.InternetAccessible {
+					observedPublicRoute = true
 				}
-				exposure.InternetAccessible = reachable == "true"
-				if isLambda {
-					exposure.AssessmentStatus = "assessed"
+				if !observedPublicRoute {
+					for _, img := range resource.Images {
+						cRef := ref
+						cRef.ContainerName = img.Name
+						cRef.ContainerType = img.ContainerType
+						if exp := exposures[cRef]; exp.AssessmentBasis == "observed" && exp.InternetAccessible {
+							observedPublicRoute = true
+							break
+						}
+					}
 				}
-				exposure.Provider = "cloud-policy"
-				exposure.AssessmentBasis = "attested"
-				exposure.Evidence = append(exposure.Evidence, "cloud policy sha256: "+evidence.SHA256, "assignment: "+sources["internetReachable"])
-				if justification != "" {
-					exposure.Evidence = append(exposure.Evidence, "justification: "+justification)
+				if !observedPublicRoute {
+					for _, image := range inventory.Images {
+						for _, asset := range image.Resources {
+							if asset.UID == ref.UID && asset.CanonicalID == ref.CanonicalID {
+								if exp := exposures[asset]; exp.AssessmentBasis == "observed" && exp.InternetAccessible {
+									observedPublicRoute = true
+									break
+								}
+							}
+						}
+						if observedPublicRoute {
+							break
+						}
+					}
 				}
-				exposures[asset] = exposure
 			}
-			attest(ref)
-			for _, image := range inventory.Images {
-				for _, asset := range image.Resources {
-					if asset.UID == ref.UID && (!isLambda || asset.CanonicalID == ref.CanonicalID) {
-						attest(asset)
+			if observedPublicRoute {
+				delete(sources, "internetReachable")
+			} else {
+				attest := func(asset model.ResourceRef) {
+					exposure := exposures[asset]
+					if isLambda && exposure.AssessmentBasis == "observed" && exposure.InternetAccessible {
+						return
+					}
+					wasUnassessed := exposure.AssessmentStatus == "unassessed"
+					exposure.InternetAccessible = reachable == "true"
+					if isLambda {
+						exposure.AssessmentStatus = "assessed"
+					}
+					exposure.Provider = "cloud-policy"
+					exposure.AssessmentBasis = "attested"
+					policyEvidence := []string{"cloud policy sha256: " + evidence.SHA256, "assignment: " + sources["internetReachable"]}
+					if justification != "" {
+						policyEvidence = append(policyEvidence, "justification: "+justification)
+					}
+					if isLambda || wasUnassessed {
+						exposure.Evidence = policyEvidence
+					} else {
+						exposure.Evidence = append(exposure.Evidence, policyEvidence...)
+					}
+					exposures[asset] = exposure
+				}
+				attest(ref)
+				for _, image := range inventory.Images {
+					for _, asset := range image.Resources {
+						if asset.UID == ref.UID && (!isLambda || asset.CanonicalID == ref.CanonicalID) {
+							attest(asset)
+						}
 					}
 				}
 			}
 		}
+		resource.ClassificationSources = map[string]string{}
+		for key, source := range sources {
+			resource.ClassificationSources[key] = "cloudPolicy:" + source
+		}
 		multiBool, _ := strconv.ParseBool(multi)
-		evidence.Assignments = append(evidence.Assignments, model.CloudPolicyAssignment{ResourceUID: ref.UID, ProviderType: providerType, SecurityImpactProfile: resolved["securityImpactProfile"], Class: class, MultiAgency: multiBool, Sources: sources})
+		evidence.Assignments = append(evidence.Assignments, model.CloudPolicyAssignment{
+			ResourceUID:           ref.UID,
+			CanonicalID:           ref.CanonicalID,
+			ProviderType:          providerType,
+			SecurityImpactProfile: resolved["securityImpactProfile"],
+			Class:                 class,
+			MultiAgency:           multiBool,
+			Sources:               sources,
+		})
 	}
 	inventory.CloudPolicy = evidence
 	return nil

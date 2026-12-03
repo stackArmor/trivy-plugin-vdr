@@ -8,6 +8,7 @@ import (
 
 type CloudPolicyAssignment struct {
 	ResourceUID           string            `json:"resourceUid"`
+	CanonicalID           string            `json:"canonicalId,omitempty"`
 	ProviderType          string            `json:"providerType"`
 	SecurityImpactProfile string            `json:"securityImpactProfile"`
 	Class                 string            `json:"class"`
@@ -138,8 +139,9 @@ func (c *CloudContext) ForResource(ref ResourceRef) *ResourceCloud {
 type ImageInventory struct {
 	ImageRef string `json:"imageRef"`
 	// NormalizedImage is the image reference without tag or digest for grouping and display only.
-	// ImageRef remains the canonical scan/deduplication key.
+	// ImageRef remains the canonical scan/deduplication key (paired with Platform when set).
 	NormalizedImage string        `json:"normalizedImage,omitempty"`
+	Platform        string        `json:"platform,omitempty"`
 	Resources       []ResourceRef `json:"resources"`
 	SkipDirs        []string      `json:"skipDirs,omitempty"`
 }
@@ -837,6 +839,7 @@ type ImageScanSummary struct {
 // that reference it, so a failure can be traced back to affected workloads.
 type FailedImageScan struct {
 	ImageRef string `json:"imageRef"`
+	Platform string `json:"platform,omitempty"`
 	// AffectedResources renders each resource as
 	// "namespace.resourceType.name.containerType.name" (or the project/region
 	// scope in place of namespace for non-Kubernetes resources).

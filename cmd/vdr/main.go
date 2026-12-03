@@ -359,10 +359,10 @@ func runK8s(ctx context.Context, cfg config.Config, logger *log.Logger, stdout i
 		}
 		warnings = append(warnings, exposureWarnings...)
 		for _, w := range exposureWarnings {
-			logger.Info("%s", w)
+			logger.Warn("%s", w)
 		}
 		if len(exposureWarnings) > 0 {
-			logger.Info("ingress/gateway exposure discovery incomplete (%d unavailable inputs); negative reachability was not assessed", len(exposureWarnings))
+			logger.Warn("ingress/gateway exposure discovery incomplete (%d error(s) above); workloads will not be reported as not internet-accessible", len(exposureWarnings))
 		}
 		for _, w := range objects.IgnoredRouteWarnings {
 			logger.Debug("%s (no Gateway listener accepts this route kind)", w)
@@ -455,7 +455,7 @@ func runCloudRun(ctx context.Context, cfg config.Config, logger *log.Logger, std
 		exposures = cloudRunExposures
 		for _, w := range exposureWarnings {
 			warnings = append(warnings, w)
-			logger.Info("%s", w)
+			logger.Warn("%s", w)
 		}
 	}
 	if cfg.ReachabilityOnly {
@@ -516,7 +516,7 @@ func runECS(ctx context.Context, cfg config.Config, logger *log.Logger, stdout i
 	runtimeSignals, runtimeWarnings := client.CollectRuntimeSignals(ctx, cfg.Regions)
 	for _, w := range runtimeWarnings {
 		warnings = append(warnings, w)
-		logger.Info("%s", w)
+		logger.Warn("%s", w)
 	}
 	runtimeMetadata := ecs.AnalyzeRuntime(taskDefinitions, runtimeSignals)
 	ecs.AttachRuntimeMetadata(inventory, runtimeMetadata)
@@ -527,7 +527,7 @@ func runECS(ctx context.Context, cfg config.Config, logger *log.Logger, stdout i
 		exposureGraph, exposureWarnings := client.CollectExposureGraph(ctx, cfg.Regions, taskDefinitions)
 		for _, w := range exposureWarnings {
 			warnings = append(warnings, w)
-			logger.Info("%s", w)
+			logger.Warn("%s", w)
 		}
 		exposures = ecs.AnalyzeExposureFromGraph(inventory, runtimeMetadata, exposureGraph)
 	}
@@ -770,14 +770,18 @@ func scanAndReport(ctx context.Context, cfg config.Config, logger *log.Logger, s
 	}
 	// Per-image failures are already logged inline as they occur (with full
 	// detail) by the scanner; here we only emit a concise aggregated summary.
-	failedImages := failedImageRefs(scanWarnings)
-	skippedImages := skippedImageRefs(scanWarnings)
+	failedImages := failedImageScans(scanWarnings)
+	skippedImages := skippedImageScans(scanWarnings)
 	scanFailures := len(failedImages)
 	if scanFailures > 0 {
 		logger.Warn("%d of %d images failed to scan:", scanFailures, len(inventory.Images))
 		for _, w := range scanWarnings {
 			if w.ImageRef != "" && !w.Skipped {
-				logger.Warn("  - %s", w.ImageRef)
+				if w.Platform != "" {
+					logger.Warn("  - %s (%s)", w.ImageRef, w.Platform)
+				} else {
+					logger.Warn("  - %s", w.ImageRef)
+				}
 			}
 		}
 	}
@@ -818,7 +822,7 @@ func scanAndReport(ctx context.Context, cfg config.Config, logger *log.Logger, s
 	return nil
 }
 
-func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger, stdout io.Writer, inventory *model.Inventory, findings []model.Finding, warnings []string, exposures map[model.ResourceRef]model.Exposure, failedImages, skippedImages []string) error {
+func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger, stdout io.Writer, inventory *model.Inventory, findings []model.Finding, warnings []string, exposures map[model.ResourceRef]model.Exposure, failedImages, skippedImages []model.FailedImageScan) error {
 	if cfg.Dedupe {
 		logger.Info("duplicate findings are merged by default since v2.0.0; pass --no-dedupe for the previous behavior")
 	}
@@ -883,8 +887,9 @@ func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger,
 		SuppressEnrichments:  cfg.ScanReachabilityOnly,
 		IncludeChainTaxonomy: cfg.IncludeChainTaxonomy,
 		Dedupe:               cfg.Dedupe,
-		FailedImages:         failedImages,
-		SkippedImages:        skippedImages,
+		FailedImageScans:     failedImages,
+		SkippedImageScans:    skippedImages,
+		ReachabilityOnly:     cfg.ReachabilityOnly,
 	})
 	if bundle := diagnostics.FromContext(ctx); bundle != nil {
 		bundle.AddJSON("scan/report.json", primary)
@@ -906,8 +911,9 @@ func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger,
 			SuppressEnrichments:  cfg.ScanReachabilityOnly,
 			IncludeChainTaxonomy: cfg.IncludeChainTaxonomy,
 			Dedupe:               cfg.Dedupe,
-			FailedImages:         failedImages,
-			SkippedImages:        skippedImages,
+			FailedImageScans:     failedImages,
+			SkippedImageScans:    skippedImages,
+			ReachabilityOnly:     cfg.ReachabilityOnly,
 		})
 		if err := writeHTMLReport(cfg.HTMLOutput, cfg.HTMLTemplate, htmlReport); err != nil {
 			return err
@@ -1058,7 +1064,30 @@ func warningText(warning scanner.Warning) string {
 	if warning.ImageRef == "" {
 		return warning.Message
 	}
+	if warning.Platform != "" {
+		return fmt.Sprintf("%s (%s): %s", warning.ImageRef, warning.Platform, warning.Message)
+	}
 	return fmt.Sprintf("%s: %s", warning.ImageRef, warning.Message)
+}
+
+func failedImageScans(warnings []scanner.Warning) []model.FailedImageScan {
+	var scans []model.FailedImageScan
+	for _, warning := range warnings {
+		if warning.ImageRef != "" && !warning.Skipped {
+			scans = append(scans, model.FailedImageScan{ImageRef: warning.ImageRef, Platform: warning.Platform})
+		}
+	}
+	return scans
+}
+
+func skippedImageScans(warnings []scanner.Warning) []model.FailedImageScan {
+	var scans []model.FailedImageScan
+	for _, warning := range warnings {
+		if warning.ImageRef != "" && warning.Skipped {
+			scans = append(scans, model.FailedImageScan{ImageRef: warning.ImageRef, Platform: warning.Platform})
+		}
+	}
+	return scans
 }
 
 // failedImageRefs returns the image refs of warnings that represent a failed

@@ -720,14 +720,27 @@ func TestScoreCloudFunctionStaticallySetsN2NLEV(t *testing.T) {
 
 	testCases := []struct {
 		name         string
+		provider     string
 		workloadKind string
 		labels       map[string]string
 		wantN2NLEV   bool
 	}{
 		{
-			name:         "WorkloadKind Function",
+			name:         "WorkloadKind Function (legacy empty provider)",
 			workloadKind: "Function",
 			wantN2NLEV:   true,
+		},
+		{
+			name:         "WorkloadKind Function (GCP Cloud Run)",
+			provider:     "gcp-cloud-run",
+			workloadKind: "Function",
+			wantN2NLEV:   true,
+		},
+		{
+			name:         "WorkloadKind Function (AWS Lambda is not GCP Cloud Function)",
+			provider:     "aws-lambda",
+			workloadKind: "Function",
+			wantN2NLEV:   false,
 		},
 		{
 			name:         "WorkloadKind function (case-insensitive)",
@@ -756,6 +769,7 @@ func TestScoreCloudFunctionStaticallySetsN2NLEV(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			in := highInput
+			in.Provider = tc.provider
 			in.WorkloadKind = tc.workloadKind
 			in.Labels = tc.labels
 
@@ -781,10 +795,38 @@ func TestScoreCloudFunctionStaticallySetsN2NLEV(t *testing.T) {
 				}
 			} else {
 				if res.Tier == "N2" && res.Column == "NLEV" {
-					t.Errorf("Standard service unexpectedly scored as N2 NLEV")
+					t.Errorf("Non-Cloud-Function workload unexpectedly scored as N2 NLEV")
 				}
 			}
 		})
+	}
+}
+
+func TestScoreAWSLambdaFunctionUsesPAINAndReachability(t *testing.T) {
+	cfg := Default()
+	res := cfg.Score(Input{
+		Provider:          "aws-lambda",
+		WorkloadKind:      "Function",
+		WorkloadName:      "payments",
+		CVSSVector:        vecCIAHigh,
+		Severity:          "CRITICAL",
+		InternetReachable: true,
+		EPSS:              0.85,
+		Exploitation:      "active",
+		Labels: map[string]string{
+			cfg.LabelKeys.SecurityImpactProfile: "CR:H/IR:H/AR:H",
+			cfg.LabelKeys.MultiAgency:           "true",
+			cfg.LabelKeys.Class:                 "C",
+		},
+	})
+	if res.Tier != "N5" || res.Word != "Debilitating" {
+		t.Fatalf("PAIN = %s/%s, want N5/Debilitating", res.Tier, res.Word)
+	}
+	if !res.LEV || !res.IRV || res.Column != "LEV+IRV" {
+		t.Fatalf("remediation = LEV:%v IRV:%v Column:%q, want LEV+IRV", res.LEV, res.IRV, res.Column)
+	}
+	if res.Class != "C" {
+		t.Fatalf("Class = %q, want C", res.Class)
 	}
 }
 

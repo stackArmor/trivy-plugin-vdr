@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	Provider = "aws-lambda"
-	latest   = "$LATEST"
+	Provider        = "aws-lambda"
+	latest          = "$LATEST"
+	latestPublished = "$LATEST.PUBLISHED"
 )
 
 type Options struct {
@@ -59,7 +60,7 @@ func Collect(ctx context.Context, opts Options) (Collection, error) {
 	scope := model.NewCloudContext(model.CloudProviderAWS, "", regions)
 	b := builder{
 		Collection: Collection{Inventory: &model.Inventory{ContextName: "lambda", Cloud: scope}},
-		images:     map[string]*model.ImageInventory{},
+		images:     map[imageKey]*model.ImageInventory{},
 		seen:       map[string]struct{}{},
 	}
 	for _, region := range scope.Regions {
@@ -77,7 +78,10 @@ func Collect(ctx context.Context, opts Options) (Collection, error) {
 		b.Inventory.Images = append(b.Inventory.Images, *image)
 	}
 	sort.Slice(b.Inventory.Images, func(i, j int) bool {
-		return b.Inventory.Images[i].ImageRef < b.Inventory.Images[j].ImageRef
+		if b.Inventory.Images[i].ImageRef != b.Inventory.Images[j].ImageRef {
+			return b.Inventory.Images[i].ImageRef < b.Inventory.Images[j].ImageRef
+		}
+		return b.Inventory.Images[i].Platform < b.Inventory.Images[j].Platform
 	})
 	sort.Slice(b.Inventory.Resources, func(i, j int) bool {
 		return b.Inventory.Resources[i].Resource.CanonicalID < b.Inventory.Resources[j].Resource.CanonicalID
@@ -119,9 +123,14 @@ type inventoryAPI interface {
 	ListTags(context.Context, *awslambda.ListTagsInput, ...func(*awslambda.Options)) (*awslambda.ListTagsOutput, error)
 }
 
+type imageKey struct {
+	imageRef string
+	platform string
+}
+
 type builder struct {
 	Collection
-	images map[string]*model.ImageInventory
+	images map[imageKey]*model.ImageInventory
 	seen   map[string]struct{}
 }
 
@@ -193,7 +202,12 @@ func (b *builder) collectRegion(ctx context.Context, region string, client inven
 					tags[functionARN] = result.Tags
 				}
 			}
-			b.addImage(functionARN, versionARN, region, name, version, image, repository, tags[functionARN])
+			var resultArchs []types.Architecture
+			if result.Configuration != nil {
+				resultArchs = result.Configuration.Architectures
+			}
+			arch, platform := functionArchitecture(resultArchs, function.Architectures)
+			b.addImage(functionARN, versionARN, region, name, version, image, repository, arch, platform, tags[functionARN], function.CapacityProviderConfig != nil)
 		}
 	}
 }
@@ -222,26 +236,52 @@ func (b *builder) incomplete(message string, args ...any) {
 	b.Inventory.Warnings = append(b.Inventory.Warnings, fmt.Sprintf(message, args...))
 }
 
-func (b *builder) addImage(functionARN, versionARN, region, name, version, image, repository string, tags map[string]string) {
+func functionArchitecture(configs ...[]types.Architecture) (arch, platform string) {
+	for _, list := range configs {
+		for _, value := range list {
+			trimmed := strings.TrimSpace(string(value))
+			if trimmed == "" {
+				continue
+			}
+			switch types.Architecture(trimmed) {
+			case types.ArchitectureArm64:
+				return string(types.ArchitectureArm64), "linux/arm64"
+			case types.ArchitectureX8664:
+				return string(types.ArchitectureX8664), "linux/amd64"
+			default:
+				return trimmed, ""
+			}
+		}
+	}
+	return string(types.ArchitectureX8664), "linux/amd64"
+}
+
+func (b *builder) addImage(functionARN, versionARN, region, name, version, image, repository, arch, platform string, tags map[string]string, managedInstances bool) {
 	ref := model.ResourceRef{
 		APIVersion: "lambda.amazonaws.com/v1", Kind: "Function", Provider: Provider,
 		Region: region, Name: name, UID: functionARN, CanonicalID: versionARN, DisplayID: versionARN,
 	}
 	const containerType = "container"
+	metadata := map[string]string{
+		"lambda.functionArn":  functionARN,
+		"lambda.version":      version,
+		"lambda.packageType":  string(types.PackageTypeImage),
+		"lambda.architecture": arch,
+	}
+	if managedInstances || version == latestPublished {
+		metadata["lambda.managedInstances"] = "true"
+	}
 	b.Inventory.Resources = append(b.Inventory.Resources, model.ResourceInventory{
-		Resource: ref,
-		Labels:   maps.Clone(tags),
-		ProviderMetadata: map[string]string{
-			"lambda.functionArn": functionARN,
-			"lambda.version":     version,
-			"lambda.packageType": string(types.PackageTypeImage),
-		},
-		Images: []model.ContainerImage{{Name: version, ContainerType: containerType, ImageRef: image, NormalizedImage: repository}},
+		Resource:         ref,
+		Labels:           maps.Clone(tags),
+		ProviderMetadata: metadata,
+		Images:           []model.ContainerImage{{Name: version, ContainerType: containerType, ImageRef: image, NormalizedImage: repository}},
 	})
-	entry := b.images[image]
+	key := imageKey{imageRef: image, platform: platform}
+	entry := b.images[key]
 	if entry == nil {
-		entry = &model.ImageInventory{ImageRef: image, NormalizedImage: repository}
-		b.images[image] = entry
+		entry = &model.ImageInventory{ImageRef: image, NormalizedImage: repository, Platform: platform}
+		b.images[key] = entry
 	}
 	ref.ContainerName = version
 	ref.ContainerType = containerType

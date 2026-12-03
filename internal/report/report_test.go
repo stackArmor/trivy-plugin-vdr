@@ -1136,3 +1136,98 @@ func TestBuildSummarySeparatesSkippedCompletedJobImages(t *testing.T) {
 		t.Fatalf("skipped image context = %+v", got.SkippedImages)
 	}
 }
+
+func TestBuildAWSLambdaFindingUsesPAINAndReachability(t *testing.T) {
+	const fnARN = "arn:aws:lambda:us-east-1:123456789012:function:payments"
+	const imgRef = "123456789012.dkr.ecr.us-east-1.amazonaws.com/payments@sha256:aaa"
+	ref := model.ResourceRef{
+		APIVersion:  "lambda.amazonaws.com/v1",
+		Kind:        "Function",
+		Provider:    "aws-lambda",
+		Region:      "us-east-1",
+		Name:        "payments",
+		UID:         fnARN,
+		CanonicalID: fnARN,
+		DisplayID:   fnARN,
+	}
+	cRef := ref
+	cRef.ContainerName, cRef.ContainerType = "$LATEST", "container"
+
+	inv := &model.Inventory{
+		ContextName: "lambda",
+		Cloud:       model.NewCloudContext("aws", "123456789012", []string{"us-east-1"}),
+		Resources: []model.ResourceInventory{{
+			Resource: ref,
+			Labels: map[string]string{
+				"vdr.fedramp.io/security-impact-profile": "CR:H/IR:H/AR:H",
+				"vdr.fedramp.io/multi-agency":            "true",
+			},
+			Images: []model.ContainerImage{{Name: "$LATEST", ContainerType: "container", ImageRef: imgRef}},
+		}},
+		Images: []model.ImageInventory{{ImageRef: imgRef, Platform: "linux/amd64", Resources: []model.ResourceRef{cRef}}},
+	}
+	finding := model.Finding{
+		ID:                "CVE-2026-9999",
+		ImageRef:          imgRef,
+		PackageName:       "openssl",
+		InstalledVersion:  "3.0.1",
+		Severity:          "CRITICAL",
+		CVSSVector:        "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		EPSS:              &model.EPSS{Score: 0.9},
+		Vulnrichment:      &model.Vulnrichment{Exploitation: "active"},
+		AffectedResources: []model.ResourceRef{cRef},
+	}
+	exposures := map[model.ResourceRef]model.Exposure{
+		cRef: {Provider: "aws-lambda", InternetAccessible: true, AssessmentStatus: "assessed", AssessmentBasis: "observed"},
+	}
+
+	got := Build(inv, []model.Finding{finding}, exposures, Options{GeneratedAt: fixedTime(), MinEPSS: -1})
+	if len(got.Findings) != 1 || got.Findings[0].Pain == nil || got.Findings[0].Remediation == nil {
+		t.Fatalf("findings = %+v", got.Findings)
+	}
+	if got.Findings[0].Pain.Tier != "N5" || got.Findings[0].Pain.Word != "Debilitating" {
+		t.Fatalf("Lambda PAIN = %+v, want N5/Debilitating (must not be forced to N2/Narrow)", got.Findings[0].Pain)
+	}
+	if !got.Findings[0].Remediation.LEV || !got.Findings[0].Remediation.IRV || got.Findings[0].Remediation.Column != "LEV+IRV" {
+		t.Fatalf("Lambda remediation = %+v, want LEV+IRV", got.Findings[0].Remediation)
+	}
+}
+
+func TestBuildSummaryOmitsImageScansInReachabilityOnlyMode(t *testing.T) {
+	inv := sampleInventory()
+	got := Build(inv, nil, nil, Options{GeneratedAt: fixedTime(), ReachabilityOnly: true})
+	if got.Summary.ImageScans != nil {
+		t.Fatalf("Summary.ImageScans = %+v, want nil in reachability-only mode", got.Summary.ImageScans)
+	}
+}
+
+func TestBuildSummaryAttributesMultiArchFailureToFailedPlatformOnly(t *testing.T) {
+	const imageRef = "123456789012.dkr.ecr.us-east-1.amazonaws.com/shared@sha256:aaa"
+	amdARN := "arn:aws:lambda:us-east-1:123456789012:function:fn-amd"
+	armARN := "arn:aws:lambda:us-east-1:123456789012:function:fn-arm"
+	amdRef := model.ResourceRef{Provider: "aws-lambda", Kind: "Function", Region: "us-east-1", Name: "fn-amd", UID: amdARN, CanonicalID: amdARN, ContainerType: "container", ContainerName: "$LATEST"}
+	armRef := model.ResourceRef{Provider: "aws-lambda", Kind: "Function", Region: "us-east-1", Name: "fn-arm", UID: armARN, CanonicalID: armARN, ContainerType: "container", ContainerName: "$LATEST"}
+
+	inv := &model.Inventory{
+		Images: []model.ImageInventory{
+			{ImageRef: imageRef, Platform: "linux/amd64", Resources: []model.ResourceRef{amdRef}},
+			{ImageRef: imageRef, Platform: "linux/arm64", Resources: []model.ResourceRef{armRef}},
+		},
+	}
+	got := Build(inv, nil, nil, Options{
+		GeneratedAt:      fixedTime(),
+		FailedImageScans: []model.FailedImageScan{{ImageRef: imageRef, Platform: "linux/arm64"}},
+	})
+	scans := got.Summary.ImageScans
+	if scans == nil || scans.Total != 2 || scans.Succeeded != 1 || scans.Failed != 1 || scans.SucceededPercent != 50 {
+		t.Fatalf("ImageScans = %+v", scans)
+	}
+	want := []model.FailedImageScan{{
+		ImageRef:          imageRef,
+		Platform:          "linux/arm64",
+		AffectedResources: []string{"lambda:" + armARN},
+	}}
+	if !reflect.DeepEqual(scans.FailedImages, want) {
+		t.Fatalf("FailedImages = %+v, want %+v", scans.FailedImages, want)
+	}
+}

@@ -277,3 +277,47 @@ func TestRenderHTMLUsesCustomTemplate(t *testing.T) {
 		t.Fatalf("custom HTML output = %q, want rendered summary and JSON", buf.String())
 	}
 }
+
+func TestRenderHTMLRendersUnassessedExposureAsUnknown(t *testing.T) {
+	const fnARN = "arn:aws:lambda:us-east-1:123456789012:function:payments"
+	ref := model.ResourceRef{
+		APIVersion:    "lambda.amazonaws.com/v1",
+		Kind:          "Function",
+		Provider:      "aws-lambda",
+		Region:        "us-east-1",
+		Name:          "payments",
+		UID:           fnARN,
+		CanonicalID:   fnARN,
+		ContainerName: "$LATEST",
+		ContainerType: "container",
+	}
+	finding := sampleFinding("CVE-2026-0009", "HIGH", 0.7)
+	finding.AffectedResources = []model.ResourceRef{ref}
+	scanReport := model.Report{
+		ContextName: "lambda",
+		Resources: []model.ResourceReport{{
+			Resource: ref,
+			Exposure: &model.Exposure{
+				Provider:           "aws-lambda",
+				InternetAccessible: false,
+				AssessmentStatus:   "unassessed",
+				Evidence:           []string{"No supported public API Gateway route, Function URL, or Lambda reachability tag"},
+			},
+			Findings: []model.Finding{finding},
+		}},
+	}
+	var buf bytes.Buffer
+	if err := RenderHTML(&buf, scanReport, ""); err != nil {
+		t.Fatalf("RenderHTML returned error: %v", err)
+	}
+	output := buf.String()
+	for _, want := range []string{
+		`exposureStatus: (exposure && exposure.assessmentStatus) || ""`,
+		`row.exposureStatus === "unassessed" ? "unknown"`,
+		`"assessmentStatus":"unassessed"`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("HTML output missing %q", want)
+		}
+	}
+}

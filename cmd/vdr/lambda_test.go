@@ -99,6 +99,12 @@ echo '{"Results":[]}'
 			if report.Summary.ImageScans == nil || report.Summary.ImageScans.Failed != wanted {
 				t.Fatalf("image scans = %+v, wanted %d failure(s)", report.Summary.ImageScans, wanted)
 			}
+			if fail {
+				failedResources := report.Summary.ImageScans.FailedImages[0].AffectedResources
+				if len(failedResources) != 1 || failedResources[0] != "lambda:"+functionARN {
+					t.Fatalf("failed resources = %v", failedResources)
+				}
+			}
 		})
 	}
 }

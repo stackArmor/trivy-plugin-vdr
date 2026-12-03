@@ -1527,3 +1527,95 @@ func TestScanCompletedJobMissingImages(t *testing.T) {
 		})
 	}
 }
+
+func TestTrivyRunnerPassesPlatformFlag(t *testing.T) {
+	fake := &fakeCommandRunner{stdout: []byte(`{"Results":[]}`)}
+	runner := TrivyRunner{Binary: "trivy", CommandRunner: fake}
+
+	if _, err := runner.ScanImageWithOptions(context.Background(), "example/app@sha256:aaa", 30*time.Second, ScanImageOptions{Platform: "linux/arm64"}); err != nil {
+		t.Fatalf("ScanImageWithOptions returned error: %v", err)
+	}
+	var gotPlatform string
+	for i := 0; i < len(fake.args)-1; i++ {
+		if fake.args[i] == "--platform" {
+			gotPlatform = fake.args[i+1]
+		}
+	}
+	if gotPlatform != "linux/arm64" {
+		t.Fatalf("args = %v, want --platform linux/arm64", fake.args)
+	}
+
+	fakeNoPlatform := &fakeCommandRunner{stdout: []byte(`{"Results":[]}`)}
+	runnerNoPlatform := TrivyRunner{Binary: "trivy", CommandRunner: fakeNoPlatform}
+	if _, err := runnerNoPlatform.ScanImageWithOptions(context.Background(), "example/app@sha256:aaa", 30*time.Second, ScanImageOptions{}); err != nil {
+		t.Fatalf("ScanImageWithOptions returned error: %v", err)
+	}
+	for _, arg := range fakeNoPlatform.args {
+		if arg == "--platform" {
+			t.Fatalf("args = %v, unexpected --platform when Platform is empty", fakeNoPlatform.args)
+		}
+	}
+}
+
+type platformOptionRunner struct {
+	mu       sync.Mutex
+	calls    []string
+	findings map[string][]model.Finding
+	errs     map[string]error
+}
+
+func (r *platformOptionRunner) ScanImage(ctx context.Context, image string, timeout time.Duration) ([]model.Finding, error) {
+	return r.ScanImageWithOptions(ctx, image, timeout, ScanImageOptions{})
+}
+
+func (r *platformOptionRunner) ScanImageWithOptions(_ context.Context, image string, _ time.Duration, opts ScanImageOptions) ([]model.Finding, error) {
+	key := image + "|" + opts.Platform
+	r.mu.Lock()
+	r.calls = append(r.calls, key)
+	r.mu.Unlock()
+	if err := r.errs[key]; err != nil {
+		return nil, err
+	}
+	return append([]model.Finding(nil), r.findings[key]...), nil
+}
+
+func TestScanInventorySeparatesMultiArchSameImageRef(t *testing.T) {
+	const imageRef = "123456789012.dkr.ecr.us-east-1.amazonaws.com/shared@sha256:aaa"
+	amdRef := model.ResourceRef{Provider: "aws-lambda", Kind: "Function", Region: "us-east-1", Name: "fn-amd", CanonicalID: "arn:aws:lambda:us-east-1:123456789012:function:fn-amd"}
+	armRef := model.ResourceRef{Provider: "aws-lambda", Kind: "Function", Region: "us-east-1", Name: "fn-arm", CanonicalID: "arn:aws:lambda:us-east-1:123456789012:function:fn-arm"}
+
+	inv := &model.Inventory{
+		Images: []model.ImageInventory{
+			{ImageRef: imageRef, Platform: "linux/amd64", Resources: []model.ResourceRef{amdRef}},
+			{ImageRef: imageRef, Platform: "linux/arm64", Resources: []model.ResourceRef{armRef}},
+		},
+	}
+	runner := &platformOptionRunner{
+		findings: map[string][]model.Finding{
+			imageRef + "|linux/amd64": {{ID: "CVE-2026-AMD"}},
+		},
+		errs: map[string]error{
+			imageRef + "|linux/arm64": errors.New("no matching manifest for linux/arm64"),
+		},
+	}
+
+	findings, warnings, err := ScanInventoryWithOptions(context.Background(), inv, runner, ScanOptions{
+		CacheCleanup:  CleanupNever,
+		RetryDelays:   []time.Duration{},
+		Logger:        log.NewWithWriter(&bytes.Buffer{}, log.LevelInfo),
+		ParallelScans: 1,
+	})
+	if err != nil {
+		t.Fatalf("ScanInventoryWithOptions returned error: %v", err)
+	}
+	wantCalls := []string{imageRef + "|linux/amd64", imageRef + "|linux/arm64"}
+	if !reflect.DeepEqual(runner.calls, wantCalls) {
+		t.Fatalf("calls = %v, want %v", runner.calls, wantCalls)
+	}
+	if len(findings) != 1 || findings[0].ID != "CVE-2026-AMD" || !reflect.DeepEqual(findings[0].AffectedResources, []model.ResourceRef{amdRef}) {
+		t.Fatalf("findings = %+v, want only amd64 finding attached to amdRef", findings)
+	}
+	if len(warnings) != 1 || warnings[0].ImageRef != imageRef || warnings[0].Platform != "linux/arm64" {
+		t.Fatalf("warnings = %+v, want single linux/arm64 warning", warnings)
+	}
+}

@@ -147,3 +147,187 @@ func TestScopeReachabilityAttestationNeedsItsOwnJustification(t *testing.T) {
 		t.Fatal("unjustified scope reachability accepted")
 	}
 }
+
+func TestLambdaCloudPolicyReachabilityPrecedenceEvidenceAndVersions(t *testing.T) {
+	const (
+		account = "123456789012"
+		region  = "us-east-1"
+		fnARN   = "arn:aws:lambda:us-east-1:123456789012:function:payments"
+		v3ARN   = fnARN + ":3"
+		image   = "123456789012.dkr.ecr.us-east-1.amazonaws.com/payments@sha256:aaa"
+	)
+	policy := `apiVersion: vdr.fedramp.io/v1alpha1
+kind: CloudResourceScoringConfig
+defaults:
+  class: "D"
+  multiAgency: "false"
+  securityImpactProfile: cr-h_ir-m_ar-l
+scopes:
+  - provider: aws
+    account: "123456789012"
+    typeRules:
+      - type: AWS::Lambda::Function
+        securityImpactProfile: cr-m_ir-m_ar-m
+        internetReachable: "false"
+        internetReachableJustification: "internal VPC trigger only"
+`
+	applyWithExposures := func(t *testing.T, inv *model.Inventory, exposures map[model.ResourceRef]model.Exposure) {
+		t.Helper()
+		filename := filepath.Join(t.TempDir(), "vdr-cloud.yaml")
+		if err := os.WriteFile(filename, []byte(policy), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Apply(filename, inv, scoring.Default(), exposures); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+	}
+
+	t.Run("unjustified Lambda false tag deletes internetReachable provenance", func(t *testing.T) {
+		ref := model.ResourceRef{Provider: "aws-lambda", Kind: "Function", Region: region, Name: "payments", UID: fnARN, CanonicalID: fnARN}
+		cRef := ref
+		cRef.ContainerName, cRef.ContainerType = "$LATEST", "container"
+		inv := &model.Inventory{
+			Cloud: model.NewCloudContext("aws", account, []string{region}),
+			Resources: []model.ResourceInventory{{
+				Resource: ref,
+				Labels:   map[string]string{"vdr.fedramp.io/internet-reachable": "false"},
+				Images:   []model.ContainerImage{{Name: "$LATEST", ContainerType: "container", ImageRef: image}},
+			}},
+			Images: []model.ImageInventory{{ImageRef: image, Resources: []model.ResourceRef{cRef}}},
+		}
+		exposures := map[model.ResourceRef]model.Exposure{
+			cRef: {Provider: "aws-lambda", AssessmentStatus: "unassessed", Evidence: []string{"Lambda tag vdr.fedramp.io/internet-reachable=false has no justification"}},
+		}
+		applyWithExposures(t, inv, exposures)
+
+		if _, ok := inv.Resources[0].ClassificationSources["internetReachable"]; ok {
+			t.Fatalf("ClassificationSources unexpectedly recorded internetReachable: %v", inv.Resources[0].ClassificationSources)
+		}
+		if _, ok := inv.CloudPolicy.Assignments[0].Sources["internetReachable"]; ok {
+			t.Fatalf("Assignment Sources unexpectedly recorded internetReachable: %v", inv.CloudPolicy.Assignments[0].Sources)
+		}
+		if exposures[cRef].AssessmentStatus != "unassessed" {
+			t.Fatalf("exposure = %+v, want unassessed", exposures[cRef])
+		}
+	})
+
+	t.Run("observed public route takes precedence, clears source, and disambiguates versions", func(t *testing.T) {
+		latestRef := model.ResourceRef{Provider: "aws-lambda", Kind: "Function", Region: region, Name: "payments", UID: fnARN, CanonicalID: fnARN}
+		latestCRef := latestRef
+		latestCRef.ContainerName, latestCRef.ContainerType = "$LATEST", "container"
+
+		v3Ref := model.ResourceRef{Provider: "aws-lambda", Kind: "Function", Region: region, Name: "payments", UID: fnARN, CanonicalID: v3ARN}
+		v3CRef := v3Ref
+		v3CRef.ContainerName, v3CRef.ContainerType = "3", "container"
+
+		inv := &model.Inventory{
+			Cloud: model.NewCloudContext("aws", account, []string{region}),
+			Resources: []model.ResourceInventory{
+				{
+					Resource: latestRef,
+					Images:   []model.ContainerImage{{Name: "$LATEST", ContainerType: "container", ImageRef: image}},
+				},
+				{
+					Resource: v3Ref,
+					Images:   []model.ContainerImage{{Name: "3", ContainerType: "container", ImageRef: image}},
+				},
+			},
+			Images: []model.ImageInventory{{ImageRef: image, Resources: []model.ResourceRef{latestCRef, v3CRef}}},
+		}
+		exposures := map[model.ResourceRef]model.Exposure{
+			latestCRef: {
+				Provider:         "aws-lambda",
+				AssessmentStatus: "unassessed",
+				Evidence:         []string{"No supported public API Gateway route, Function URL, or Lambda reachability tag"},
+			},
+			v3CRef: {
+				Provider:           "aws-lambda",
+				InternetAccessible: true,
+				AssessmentStatus:   "assessed",
+				AssessmentBasis:    "observed",
+				Evidence:           []string{"public API Gateway route POST /pay"},
+			},
+		}
+		applyWithExposures(t, inv, exposures)
+
+		if len(inv.CloudPolicy.Assignments) != 2 {
+			t.Fatalf("assignments = %+v, want 2 version entries", inv.CloudPolicy.Assignments)
+		}
+		if inv.CloudPolicy.Assignments[0].CanonicalID != fnARN || inv.CloudPolicy.Assignments[1].CanonicalID != v3ARN {
+			t.Fatalf("canonicalIds = %q, %q", inv.CloudPolicy.Assignments[0].CanonicalID, inv.CloudPolicy.Assignments[1].CanonicalID)
+		}
+		// $LATEST was attested by cloud-policy and unassessed placeholder evidence was replaced.
+		if inv.Resources[0].ClassificationSources["internetReachable"] != "cloudPolicy:scopes[0].typeRules[0]" {
+			t.Fatalf("$LATEST ClassificationSources = %v", inv.Resources[0].ClassificationSources)
+		}
+		if inv.CloudPolicy.Assignments[0].Sources["internetReachable"] != "scopes[0].typeRules[0]" {
+			t.Fatalf("$LATEST assignment sources = %v", inv.CloudPolicy.Assignments[0].Sources)
+		}
+		gotLatest := exposures[latestCRef]
+		if gotLatest.InternetAccessible || gotLatest.AssessmentStatus != "assessed" || gotLatest.Provider != "cloud-policy" {
+			t.Fatalf("$LATEST exposure = %+v", gotLatest)
+		}
+		for _, ev := range gotLatest.Evidence {
+			if strings.Contains(ev, "No supported public API Gateway route") {
+				t.Fatalf("$LATEST exposure kept stale unassessed evidence: %v", gotLatest.Evidence)
+			}
+		}
+		// :3 had an observed public route -> policy skipped and source deleted.
+		if _, ok := inv.Resources[1].ClassificationSources["internetReachable"]; ok {
+			t.Fatalf(":3 ClassificationSources unexpectedly recorded internetReachable: %v", inv.Resources[1].ClassificationSources)
+		}
+		if _, ok := inv.CloudPolicy.Assignments[1].Sources["internetReachable"]; ok {
+			t.Fatalf(":3 assignment sources unexpectedly recorded internetReachable: %v", inv.CloudPolicy.Assignments[1].Sources)
+		}
+		if gotV3 := exposures[v3CRef]; !gotV3.InternetAccessible || gotV3.AssessmentBasis != "observed" || gotV3.Provider != "aws-lambda" {
+			t.Fatalf(":3 exposure mutated: %+v", gotV3)
+		}
+		if _, leaked := exposures[v3Ref]; leaked {
+			t.Fatalf(":3 bare ref was spuriously attested: %+v", exposures[v3Ref])
+		}
+	})
+
+	t.Run("underscore justification tag works and does not duplicate justification evidence", func(t *testing.T) {
+		ref := model.ResourceRef{Provider: "aws-lambda", Kind: "Function", Region: region, Name: "payments", UID: fnARN, CanonicalID: fnARN}
+		cRef := ref
+		cRef.ContainerName, cRef.ContainerType = "$LATEST", "container"
+		inv := &model.Inventory{
+			Cloud: model.NewCloudContext("aws", account, []string{region}),
+			Resources: []model.ResourceInventory{{
+				Resource: ref,
+				Labels: map[string]string{
+					"vdr_fedramp_io_internet_reachable":               "false",
+					"vdr_fedramp_io_internet_reachable_justification": "eventbridge only",
+				},
+				Images: []model.ContainerImage{{Name: "$LATEST", ContainerType: "container", ImageRef: image}},
+			}},
+			Images: []model.ImageInventory{{ImageRef: image, Resources: []model.ResourceRef{cRef}}},
+		}
+		exposures := map[model.ResourceRef]model.Exposure{
+			cRef: {
+				Provider:         "aws-lambda",
+				AssessmentStatus: "assessed",
+				AssessmentBasis:  "attested",
+				Evidence:         []string{"declared by Lambda tag vdr.fedramp.io/internet-reachable=false", "justification: eventbridge only"},
+			},
+		}
+		applyWithExposures(t, inv, exposures)
+
+		if inv.Resources[0].ClassificationSources["internetReachable"] != "cloudPolicy:tag-override" {
+			t.Fatalf("ClassificationSources = %v", inv.Resources[0].ClassificationSources)
+		}
+		got := exposures[cRef]
+		if got.InternetAccessible || got.AssessmentStatus != "assessed" || got.Provider != "cloud-policy" {
+			t.Fatalf("exposure = %+v", got)
+		}
+		justifications := 0
+		for _, ev := range got.Evidence {
+			if strings.HasPrefix(ev, "justification: ") {
+				justifications++
+			}
+		}
+		if justifications != 1 {
+			t.Fatalf("expected exactly 1 justification entry, got %d in %v", justifications, got.Evidence)
+		}
+	})
+}
