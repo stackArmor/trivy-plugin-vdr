@@ -1,6 +1,7 @@
 package scoring
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,8 +16,7 @@ const (
 	vecConfHi  = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N" // confidentiality
 )
 
-// TestWorkedExamples reproduces the worked examples published in the PAIN
-// methodology (PAIN expected N5/N3/N2/N5/N3/N3).
+// TestWorkedExamples applies the current cut points to representative PAIN scenarios.
 func TestWorkedExamples(t *testing.T) {
 	cfg := Default()
 
@@ -30,12 +30,12 @@ func TestWorkedExamples(t *testing.T) {
 		{
 			name:  "1 RCE on data-sensitive multi",
 			in:    Input{CVSSVector: vecCIAHigh, Labels: map[string]string{"vdr.fedramp.io/security-impact-profile": "data-sensitive", "vdr.fedramp.io/multi-agency": "true"}},
-			wantS: 1.00, wantWord: "Debilitating", wantTier: "N5",
+			wantS: 0.9928025191183085, wantWord: "Disruptive", wantTier: "N4",
 		},
 		{
 			name:  "2 same RCE on dev-test single",
 			in:    Input{CVSSVector: vecCIAHigh, Labels: map[string]string{"vdr.fedramp.io/security-impact-profile": "dev-test", "vdr.fedramp.io/multi-agency": "false"}},
-			wantS: 0.63, wantWord: "Disruptive", wantTier: "N3",
+			wantS: 0.63, wantWord: "Narrow", wantTier: "N2",
 		},
 		{
 			name:  "3 info-leak on data-sensitive multi",
@@ -45,7 +45,7 @@ func TestWorkedExamples(t *testing.T) {
 		{
 			name:  "4 RCE on cicd-pipeline tagged multi-agency",
 			in:    Input{CVSSVector: vecCIAHigh, Labels: map[string]string{"vdr.fedramp.io/security-impact-profile": "cicd-pipeline", "vdr.fedramp.io/multi-agency": "true"}},
-			wantS: 1.00, wantWord: "Debilitating", wantTier: "N5",
+			wantS: 0.9928025191183085, wantWord: "Disruptive", wantTier: "N4",
 		},
 		{
 			name:  "5 DoS on public-edge single",
@@ -53,8 +53,6 @@ func TestWorkedExamples(t *testing.T) {
 			wantS: 0.84, wantWord: "Disruptive", wantTier: "N3",
 		},
 		{
-			// A single High/High alignment is intentionally Disruptive under the
-			// calibrated 0.933 Debilitating boundary.
 			name:  "6 confidentiality on untagged (built-in default)",
 			in:    Input{CVSSVector: vecConfHi},
 			wantS: 0.84, wantWord: "Disruptive", wantTier: "N3",
@@ -105,16 +103,16 @@ func TestFailSafeForcesN5WhenNoDefault(t *testing.T) {
 	}
 }
 
-func TestSingleAgencyControlPlaneCapsAtN4(t *testing.T) {
+func TestCICDPipelineWithOneAgencyIsDisruptive(t *testing.T) {
 	cfg := Default()
-	// A critical control-plane archetype tagged single-agency caps at N4 (Debilitating,
-	// one agency); only an explicit multi-agency tag reaches N5.
+	// The CI/CD profile has a Medium availability requirement, so even an
+	// all-High CVSS vector is below the Debilitating boundary.
 	got := cfg.Score(Input{CVSSVector: vecCIAHigh, Labels: map[string]string{
 		"vdr.fedramp.io/security-impact-profile": "cicd-pipeline",
 		"vdr.fedramp.io/multi-agency":            "false",
 	}})
-	if got.Tier != "N4" {
-		t.Errorf("Tier = %s, want N4 (single-agency must not reach N5)", got.Tier)
+	if got.Word != "Disruptive" || got.Tier != "N3" {
+		t.Errorf("Score() = %s/%s, want Disruptive/N3", got.Word, got.Tier)
 	}
 }
 
@@ -250,14 +248,14 @@ func TestTechnicalImpactRaisesTier(t *testing.T) {
 	weakRCE := "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:L"
 	base := Input{CVSSVector: weakRCE, Labels: map[string]string{"vdr.fedramp.io/security-impact-profile": "data-sensitive"}}
 
-	if got := cfg.Score(base).Tier; got != "N3" {
-		t.Fatalf("baseline Tier = %s, want N3 (precondition)", got)
+	if got := cfg.Score(base).Tier; got != "N2" {
+		t.Fatalf("baseline Tier = %s, want N2 (precondition)", got)
 	}
 	withTI := base
 	withTI.TechnicalImpact = "total"
 	r := cfg.Score(withTI)
-	if r.Tier != "N4" {
-		t.Errorf("with TI=total Tier = %s, want N4 (floor lifts L->H)", r.Tier)
+	if r.Tier != "N3" {
+		t.Errorf("with TI=total Tier = %s, want N3 (floor lifts L->H)", r.Tier)
 	}
 	if r.SeveritySource != "cvss+technicalImpact" {
 		t.Errorf("SeveritySource = %q, want cvss+technicalImpact", r.SeveritySource)
@@ -393,9 +391,9 @@ func TestWordThresholds(t *testing.T) {
 		want string
 	}{
 		{0.28, "Minimal"}, {defaultWordThresholds.Narrow, "Narrow"},
-		{0.56, "Narrow"}, {defaultWordThresholds.Disruptive, "Disruptive"},
-		{0.932, "Disruptive"}, {defaultWordThresholds.Debilitating, "Debilitating"},
-		{1.0, "Debilitating"},
+		{0.56, "Narrow"}, {math.Nextafter(0.84, 0), "Narrow"},
+		{0.84, "Disruptive"}, {0.933, "Disruptive"},
+		{math.Nextafter(1.0, 0), "Disruptive"}, {1.0, "Debilitating"},
 	}
 	for _, c := range cases {
 		if got := cfg.wordFromScalar(c.s); got != c.want {
@@ -405,6 +403,30 @@ func TestWordThresholds(t *testing.T) {
 	// Zero-value config falls back to the built-in thresholds (never all-Debilitating).
 	if got := (&Config{}).wordFromScalar(0.5); got != "Narrow" {
 		t.Errorf("zero-value config wordFromScalar(0.5) = %s, want Narrow (fallback)", got)
+	}
+}
+
+func TestPAINScalarCapTolerance(t *testing.T) {
+	cfg := Default()
+	divisor := painNormalizationDivisor
+	oneBelow := math.Nextafter(divisor, 0)
+	twoBelow := math.Nextafter(oneBelow, 0)
+	for _, tc := range []struct {
+		name string
+		u    float64
+		want string
+	}{
+		{"above cap", math.Nextafter(divisor, math.Inf(1)), "Debilitating"},
+		{"at cap", divisor, "Debilitating"},
+		{"one step below cap", oneBelow, "Debilitating"},
+		{"two steps below cap", twoBelow, "Disruptive"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scalar := painScalar(tc.u)
+			if got := cfg.wordFromScalar(scalar); got != tc.want {
+				t.Errorf("score %.17g maps to %s, want %s", scalar, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -424,9 +446,9 @@ func TestCalibratedImpactAnchors(t *testing.T) {
 			wantS: 0.28115159694107067, wantWord: "Narrow", wantTier: "N2",
 		},
 		{
-			name:   "High impact at Medium requirement starts Disruptive",
+			name:   "High impact at Medium requirement is Narrow",
 			vector: vecConfHi, archetype: "app-tier",
-			wantS: 0.5623031938821413, wantWord: "Disruptive", wantTier: "N3",
+			wantS: 0.5623031938821413, wantWord: "Narrow", wantTier: "N2",
 		},
 		{
 			name:   "one High High alignment remains Disruptive",
@@ -434,9 +456,9 @@ func TestCalibratedImpactAnchors(t *testing.T) {
 			wantS: 0.843454790823212, wantWord: "Disruptive", wantTier: "N3",
 		},
 		{
-			name:   "High High plus High Medium is Debilitating",
+			name:   "High High plus High Medium is Disruptive",
 			vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:H/A:H", archetype: "orchestrator",
-			wantS: 0.9334233018443544, wantWord: "Debilitating", wantTier: "N4",
+			wantS: 0.9334233018443544, wantWord: "Disruptive", wantTier: "N3",
 		},
 	}
 	for _, tc := range cases {
@@ -448,6 +470,71 @@ func TestCalibratedImpactAnchors(t *testing.T) {
 				t.Fatalf("Score() = S %.15f, %s/%s; want %.15f, %s/%s", got.Severity, got.Word, got.Tier, tc.wantS, tc.wantWord, tc.wantTier)
 			}
 		})
+	}
+}
+
+func TestDefaultCalibrationAcrossAllPAINStates(t *testing.T) {
+	cfg := Default()
+	var impacts, requirements []string
+	for _, a := range []string{"N", "L", "H"} {
+		for _, b := range []string{"N", "L", "H"} {
+			for _, c := range []string{"N", "L", "H"} {
+				impacts = append(impacts, fmt.Sprintf("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:%s/I:%s/A:%s", a, b, c))
+			}
+		}
+	}
+	for _, a := range []string{"l", "m", "h"} {
+		for _, b := range []string{"l", "m", "h"} {
+			for _, c := range []string{"l", "m", "h"} {
+				requirements = append(requirements, fmt.Sprintf("cr-%s_ir-%s_ar-%s", a, b, c))
+			}
+		}
+	}
+	scopes := []struct {
+		multiAgency      string
+		disruptiveTier   string
+		debilitatingTier string
+	}{
+		{"false", "N3", "N4"},
+		{"true", "N4", "N5"},
+	}
+	for _, scope := range scopes {
+		counts := map[string]int{}
+		highestNarrow, lowestDisruptive := 0.0, 1.0
+		for _, vector := range impacts {
+			for _, profile := range requirements {
+				result := cfg.Score(Input{CVSSVector: vector, Labels: map[string]string{
+					"vdr.fedramp.io/security-impact-profile": profile,
+					"vdr.fedramp.io/multi-agency":            scope.multiAgency,
+				}})
+				counts[result.Word]++
+				switch result.Word {
+				case "Narrow":
+					highestNarrow = math.Max(highestNarrow, result.Severity)
+					if result.Tier != "N2" {
+						t.Fatalf("Narrow tier = %s, want N2 for %s/%s", result.Tier, vector, profile)
+					}
+				case "Disruptive":
+					lowestDisruptive = math.Min(lowestDisruptive, result.Severity)
+					if result.Tier != scope.disruptiveTier {
+						t.Fatalf("Disruptive tier = %s, want %s for %s/%s", result.Tier, scope.disruptiveTier, vector, profile)
+					}
+				case "Debilitating":
+					if vector != vecCIAHigh || profile != "cr-h_ir-h_ar-h" || result.Severity != 1.0 || result.Tier != scope.debilitatingTier {
+						t.Fatalf("unexpected Debilitating state for %s/%s: S=%v, tier=%s", vector, profile, result.Severity, result.Tier)
+					}
+				}
+			}
+		}
+		for word, want := range map[string]int{"Minimal": 90, "Narrow": 412, "Disruptive": 226, "Debilitating": 1} {
+			if counts[word] != want {
+				t.Errorf("multi-agency %s: %s count = %d, want %d", scope.multiAgency, word, counts[word], want)
+			}
+		}
+		if math.Abs(highestNarrow-0.827696/painNormalizationDivisor) > 1e-12 ||
+			math.Abs(lowestDisruptive-0.84/painNormalizationDivisor) > 1e-12 {
+			t.Errorf("boundary neighbors = (%g, %g), want (~0.831100, ~0.843455)", highestNarrow, lowestDisruptive)
+		}
 	}
 }
 

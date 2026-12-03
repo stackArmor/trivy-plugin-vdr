@@ -590,7 +590,7 @@ func (c *Config) Score(in Input) Result {
 	// expression. PAIN retains U rather than applying the 0.915 CVSS MISS cap,
 	// then normalizes against the all-High-impact/all-High-requirement maximum.
 	u := 1 - ((1 - cImp*cr) * (1 - iImp*ir) * (1 - aImp*ar))
-	s := math.Min(u, painNormalizationDivisor) / painNormalizationDivisor
+	s := painScalar(u)
 	word := c.wordFromScalar(s)
 
 	multi, multiSource := c.resolveMultiAgency(in.Namespace, in.Labels, in.NamespaceLabels)
@@ -1029,17 +1029,24 @@ func normalizeReq(req string) string {
 	}
 }
 
-// defaultWordThresholds is the standards-based calibration. Narrow begins at
-// one High impact aligned with a Low requirement (0.28 / D_H); Disruptive at
-// one High impact aligned with a Medium requirement (0.56 / D_H); and 0.933
-// separates the strongest non-compound state from the weakest state containing
-// one High/High alignment plus another High impact at Medium or High. The cut
-// points remain governed configuration and may be overridden via
-// wordThresholds.
+// painScalar normalizes U against the theoretical maximum. A value one
+// rounding step below the maximum is treated as equal to it, matching TSW.
+func painScalar(u float64) float64 {
+	if u >= math.Nextafter(painNormalizationDivisor, math.Inf(-1)) {
+		return 1.0
+	}
+	return u / painNormalizationDivisor
+}
+
+// defaultWordThresholds are the governed PAIN cut points shared with TSW.
+// Narrow begins at one High impact on a Low requirement (0.28 / D_H).
+// Disruptive starts at 0.84, just below one High/High alignment (0.84 / D_H).
+// Debilitating requires the maximum normalized score. A governed scoring file
+// may override these defaults via wordThresholds.
 var defaultWordThresholds = WordThresholds{
 	Narrow:       0.28115159694107,
-	Disruptive:   0.56230319388214,
-	Debilitating: 0.933,
+	Disruptive:   0.84,
+	Debilitating: 1.0,
 }
 
 // wordFromScalar maps the normalized environmental impact scalar to a FedRAMP

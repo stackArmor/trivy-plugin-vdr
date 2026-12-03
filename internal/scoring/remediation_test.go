@@ -2,12 +2,12 @@ package scoring
 
 import "testing"
 
-// dataSensitiveN5 builds an input that scores PAIN-5 (data-sensitive, multi-agency,
+// maximumPAINInput builds an input that scores PAIN-5 (H/H/H, multi-agency,
 // C:H/I:H/A:H), varying the exploitability/reachability inputs.
-func dataSensitiveN5(epss float64, exploitation string, irv bool) Input {
+func maximumPAINInput(epss float64, exploitation string, irv bool) Input {
 	return Input{
 		CVSSVector:        vecCIAHigh,
-		Labels:            map[string]string{"vdr.fedramp.io/security-impact-profile": "data-sensitive", "vdr.fedramp.io/multi-agency": "true"},
+		Labels:            map[string]string{"vdr.fedramp.io/security-impact-profile": "cr-h_ir-h_ar-h", "vdr.fedramp.io/multi-agency": "true"},
 		EPSS:              epss,
 		Exploitation:      exploitation,
 		InternetReachable: irv,
@@ -27,29 +27,29 @@ func TestRemediationColumnsAndMatrix(t *testing.T) {
 		wantLEV   bool
 		wantIRV   bool
 	}{
-		{"LEV+IRV via EPSS >= 0.20", dataSensitiveN5(0.20, "none", true), "LEV+IRV", 2, "2 days", true, true},
-		{"NLEV when IRV but EPSS < 0.20", dataSensitiveN5(0.19, "none", true), "NLEV", 16, "16 days", false, true},
+		{"LEV+IRV via EPSS >= 0.20", maximumPAINInput(0.20, "none", true), "LEV+IRV", 2, "2 days", true, true},
+		{"NLEV when IRV but EPSS < 0.20", maximumPAINInput(0.19, "none", true), "NLEV", 16, "16 days", false, true},
 		{"LEV+NIRV when public asset CVE is AV:L and EPSS >= 0.55", func() Input {
-			in := dataSensitiveN5(0.55, "none", true)
+			in := maximumPAINInput(0.55, "none", true)
 			in.CVSSVector = "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 			return in
 		}(), "LEV+NIRV", 4, "4 days", true, false},
 		{"NLEV when public asset CVE is AV:L and EPSS < 0.55", func() Input {
-			in := dataSensitiveN5(0.54, "none", true)
+			in := maximumPAINInput(0.54, "none", true)
 			in.CVSSVector = "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 			return in
 		}(), "NLEV", 16, "16 days", false, false},
 		{"LEV+NIRV when public asset CVE lacks AV and EPSS >= 0.55", func() Input {
-			in := dataSensitiveN5(0.55, "none", true)
+			in := maximumPAINInput(0.55, "none", true)
 			in.CVSSVector = "CVSS:3.1/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
 			return in
 		}(), "LEV+NIRV", 4, "4 days", true, false},
-		{"LEV+NIRV via EPSS >= 0.55", dataSensitiveN5(0.55, "none", false), "LEV+NIRV", 4, "4 days", true, false},
-		{"NLEV (low EPSS, no active, not reachable)", dataSensitiveN5(0.54, "none", false), "NLEV", 16, "16 days", false, false},
-		{"LEV+NIRV via active exploitation", dataSensitiveN5(0.10, "active", false), "LEV+NIRV", 4, "4 days", true, false},
+		{"LEV+NIRV via EPSS >= 0.55", maximumPAINInput(0.55, "none", false), "LEV+NIRV", 4, "4 days", true, false},
+		{"NLEV (low EPSS, no active, not reachable)", maximumPAINInput(0.54, "none", false), "NLEV", 16, "16 days", false, false},
+		{"LEV+NIRV via active exploitation", maximumPAINInput(0.10, "active", false), "LEV+NIRV", 4, "4 days", true, false},
 		// Reachability selects IRV only after LEV is established; an
 		// AV:N/AC:L/PR:N/UI:N vector does not independently establish LEV.
-		{"NLEV despite reachable network vector when EPSS < 0.20", dataSensitiveN5(0.19, "none", true), "NLEV", 16, "16 days", false, true},
+		{"NLEV despite reachable network vector when EPSS < 0.20", maximumPAINInput(0.19, "none", true), "NLEV", 16, "16 days", false, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,7 +90,7 @@ func TestRemediationClassTables(t *testing.T) {
 	for class, want := range wants {
 		cfg := Default()
 		cfg.Defaults.Class = class
-		r := cfg.Score(dataSensitiveN5(0.9, "active", true))
+		r := cfg.Score(maximumPAINInput(0.9, "active", true))
 		if r.Class != class {
 			t.Errorf("class %s: resolved Class = %s", class, r.Class)
 		}
@@ -188,8 +188,8 @@ func TestApplyClusterDefaults(t *testing.T) {
 func TestMultiAgencyHierarchy(t *testing.T) {
 	cfg := Default()
 	cfg.MultiAgencyNamespaces = []string{"tenant-*"}
-	// data-sensitive (H/H/M) + C:H/I:H/A:H => Debilitating; multi => N5, single => N4.
-	base := Input{CVSSVector: vecCIAHigh, Labels: map[string]string{"vdr.fedramp.io/security-impact-profile": "data-sensitive"}}
+	// H/H/H + C:H/I:H/A:H => Debilitating; multi => N5, single => N4.
+	base := Input{CVSSVector: vecCIAHigh, Labels: map[string]string{"vdr.fedramp.io/security-impact-profile": "cr-h_ir-h_ar-h"}}
 
 	in := base
 	in.Namespace = "tenant-x"

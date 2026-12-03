@@ -51,9 +51,9 @@ func TestBuildAssignsPainFromLabel(t *testing.T) {
 	if len(got.Findings) != 1 || got.Findings[0].Pain == nil {
 		t.Fatalf("expected one finding with PAIN, got %#v", got.Findings)
 	}
-	// dev-test (L/L/L) with a C:H/I:H/A:H impact => Disruptive, single-agency => N3.
-	if got.Findings[0].Pain.Tier != "N3" {
-		t.Errorf("Tier = %s, want N3", got.Findings[0].Pain.Tier)
+	// dev-test (L/L/L) with a C:H/I:H/A:H impact => Narrow => N2.
+	if got.Findings[0].Pain.Tier != "N2" {
+		t.Errorf("Tier = %s, want N2", got.Findings[0].Pain.Tier)
 	}
 	if got.Findings[0].Pain.SecurityImpactProfileSource != "label" {
 		t.Errorf("SecurityImpactProfileSource = %s, want label", got.Findings[0].Pain.SecurityImpactProfileSource)
@@ -64,8 +64,8 @@ func TestBuildAssignsPainFromLabel(t *testing.T) {
 	if len(res.Resources) != 1 || len(res.Resources[0].Findings) != 1 || res.Resources[0].Findings[0].Pain == nil {
 		t.Fatalf("expected scoped finding with PAIN in resources view, got %#v", res.Resources)
 	}
-	if res.Resources[0].Findings[0].Pain.Tier != "N3" {
-		t.Errorf("resource-view Tier = %s, want N3", res.Resources[0].Findings[0].Pain.Tier)
+	if res.Resources[0].Findings[0].Pain.Tier != "N2" {
+		t.Errorf("resource-view Tier = %s, want N2", res.Resources[0].Findings[0].Pain.Tier)
 	}
 }
 
@@ -132,8 +132,8 @@ func TestBuildReportsOptionalSecurityRequirementsCeiling(t *testing.T) {
 }
 
 func TestBuildPainWorstAcrossAffected(t *testing.T) {
-	// One finding affects a privileged-identity asset (=> N4) and a dev-test asset (=> N3);
-	// the finding-level PAIN must be the worst (N4).
+	// One finding affects a privileged-identity asset (N3) and a dev-test asset (N2);
+	// the finding-level PAIN must be the worst (N3).
 	privilegedWorkload := model.ResourceRef{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "apps", Name: "identity-admin"}
 	privilegedRef := privilegedWorkload
 	privilegedRef.ContainerName = "app"
@@ -156,8 +156,8 @@ func TestBuildPainWorstAcrossAffected(t *testing.T) {
 	if len(got.Findings) != 1 || got.Findings[0].Pain == nil {
 		t.Fatalf("expected one finding with PAIN, got %#v", got.Findings)
 	}
-	if got.Findings[0].Pain.Tier != "N4" {
-		t.Errorf("worst PAIN = %s, want N4", got.Findings[0].Pain.Tier)
+	if got.Findings[0].Pain.Tier != "N3" {
+		t.Errorf("worst PAIN = %s, want N3", got.Findings[0].Pain.Tier)
 	}
 	if len(got.Findings[0].Affected) != 2 {
 		t.Fatalf("expected 2 affected entries with per-asset PAIN, got %#v", got.Findings[0].Affected)
@@ -180,12 +180,12 @@ func TestBuildComputesRemediation(t *testing.T) {
 		t.Fatalf("expected finding with remediation, got %#v", got.Findings)
 	}
 	rem := got.Findings[0].Remediation
-	// data-sensitive + multi + C:H/I:H/A:H => N5; LEV + IRV; Class C => 2 days.
-	if got.Findings[0].Pain.Tier != "N5" {
-		t.Fatalf("Tier = %s, want N5", got.Findings[0].Pain.Tier)
+	// data-sensitive + multi + C:H/I:H/A:H => N4; LEV + IRV; Class C => 4 days.
+	if got.Findings[0].Pain.Tier != "N4" {
+		t.Fatalf("Tier = %s, want N4", got.Findings[0].Pain.Tier)
 	}
-	if rem.Class != "C" || rem.Column != "LEV+IRV" || rem.DeadlineDays != 2 || rem.Deadline != "2 days" {
-		t.Errorf("remediation = %+v, want Class C / LEV+IRV / 2 days", rem)
+	if rem.Class != "C" || rem.Column != "LEV+IRV" || rem.DeadlineDays != 4 || rem.Deadline != "4 days" {
+		t.Errorf("remediation = %+v, want Class C / LEV+IRV / 4 days", rem)
 	}
 }
 
@@ -321,10 +321,10 @@ func TestRenderHTMLIncludesPainColumnAndData(t *testing.T) {
 	if !strings.Contains(out, "<th>PAIN</th>") {
 		t.Error("HTML missing PAIN column header")
 	}
-	if !strings.Contains(out, "\"tier\":\"N3\"") {
+	if !strings.Contains(out, "\"tier\":\"N2\"") {
 		t.Error("HTML missing serialized PAIN data")
 	}
-	// dev-test N3, no LEV, no IRV => NLEV, Class B => 192 days.
+	// dev-test N2, no LEV, no IRV => NLEV, Class B => 192 days.
 	if !strings.Contains(out, "\"deadline\":\"192 days\"") {
 		t.Error("HTML missing serialized FedRAMP remediation deadline")
 	}

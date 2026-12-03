@@ -57,7 +57,7 @@ The ConfigMap carries:
 > **not** read from this ConfigMap — a `wordThresholds` block in the ConfigMap's
 > `scoring.yaml` is ignored. They can only be changed via a governed
 > `--scoring-config` file (or left at the built-in defaults
-> 0.28115159694107 / 0.56230319388214 / 0.933), so
+> 0.28115159694107 / 0.84 / 1.0), so
 > the scoring calibration isn't altered by ad-hoc in-cluster edits.
 >
 > The compositional `reasonCodes` registry is also governed built-in policy. A
