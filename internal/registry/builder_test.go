@@ -1,7 +1,9 @@
 package registry
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -9,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stackArmor/trivy-plugin-vdr/internal/log"
 )
 
 type fakeCall struct {
@@ -438,5 +442,269 @@ func TestRegistryAssumesRoleFromProfile(t *testing.T) {
 	}
 	if env := strings.Join(runner.envs["aws ecr get-login-password --region us-east-1"], " "); !strings.Contains(env, "AWS_ACCESS_KEY_ID=ASIAVDR") {
 		t.Fatalf("ecr login env = %q, want the assumed role's credentials", env)
+	}
+}
+
+func writeAmbientDockerConfig(t *testing.T, body any) string {
+	t.Helper()
+	ambientDir := t.TempDir()
+	data, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("marshal ambient docker config: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ambientDir, "config.json"), data, 0o600); err != nil {
+		t.Fatalf("write ambient docker config: %v", err)
+	}
+	t.Setenv("DOCKER_CONFIG", ambientDir)
+	return ambientDir
+}
+
+func TestBuildPreservesAmbientECRAuthWhileFetchingOtherECRHosts(t *testing.T) {
+	crossAccountHost := "232139053174.dkr.ecr.us-gov-west-1.amazonaws.com"
+	clusterAddonHost := "013241004608.dkr.ecr.us-gov-west-1.amazonaws.com"
+	crossAccountToken := "cross-account-secret-token"
+
+	writeAmbientDockerConfig(t, map[string]any{
+		"auths": map[string]any{
+			"https://" + crossAccountHost: map[string]string{
+				"auth": base64.StdEncoding.EncodeToString([]byte("AWS:" + crossAccountToken)),
+			},
+		},
+	})
+
+	runner := &fakeRunner{outputs: map[string]string{"aws": "cluster-role-ecr-token"}}
+	var logBuf bytes.Buffer
+	logger := log.NewWithWriter(&logBuf, log.LevelDebug)
+
+	images := []string{
+		crossAccountHost + "/app/api:v1",
+		clusterAddonHost + "/eks/coredns:v1.11.1",
+	}
+	res, err := Build(context.Background(), images, nil, Options{EnableECR: true, Runner: runner}, logger)
+	if err != nil {
+		t.Fatalf("Build error: %v", err)
+	}
+	defer res.Cleanup()
+
+	if got := runner.countCalls("aws"); got != 1 {
+		t.Fatalf("aws called %d times, want 1 (only for %s): %+v", got, clusterAddonHost, runner.calls)
+	}
+
+	auths := readAuths(t, res.Dir)
+	if got := auths[crossAccountHost]; got.Username != "AWS" || got.Password != crossAccountToken {
+		t.Fatalf("cross-account ECR auth was overwritten: got %+v", got)
+	}
+	if got := auths[clusterAddonHost]; got.Username != "AWS" || got.Password != "cluster-role-ecr-token" {
+		t.Fatalf("cluster addon ECR auth = %+v, want cluster-role-ecr-token", got)
+	}
+	if got := res.Credentials[crossAccountHost]; got.Password != crossAccountToken {
+		t.Fatalf("result.Credentials[%s] = %+v, want preserved ambient token", crossAccountHost, got)
+	}
+	if got := res.Credentials[clusterAddonHost]; got.Password != "cluster-role-ecr-token" {
+		t.Fatalf("result.Credentials[%s] = %+v, want cluster-role-ecr-token", clusterAddonHost, got)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "registry: preserving ambient credentials for "+crossAccountHost) {
+		t.Fatalf("expected debug log for preserved ambient credentials, got:\n%s", logs)
+	}
+	if strings.Contains(logs, crossAccountToken) || strings.Contains(logs, "cluster-role-ecr-token") {
+		t.Fatalf("debug log leaked token material:\n%s", logs)
+	}
+}
+
+func TestBuildSkipsAWSCLIWhenAllECRHostsCoveredByAmbientAuth(t *testing.T) {
+	crossAccountHost := "232139053174.dkr.ecr.us-gov-west-1.amazonaws.com"
+	writeAmbientDockerConfig(t, map[string]any{
+		"auths": map[string]DockerAuth{
+			crossAccountHost: newAuth("AWS", "ambient-ecr-token"),
+		},
+	})
+
+	runner := &fakeRunner{errs: map[string]error{"aws": errors.New("aws should not be called")}}
+	res, err := Build(
+		context.Background(),
+		[]string{crossAccountHost + "/app/api:v1"},
+		nil,
+		Options{EnableECR: true, AWSRoleARN: "arn:aws-us-gov:iam::111111111111:role/VDR", Runner: runner},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("Build error: %v", err)
+	}
+	defer res.Cleanup()
+
+	if got := runner.countCalls("aws"); got != 0 {
+		t.Fatalf("aws called %d times, want 0: %+v", got, runner.calls)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	auths := readAuths(t, res.Dir)
+	if auths[crossAccountHost].Password != "ambient-ecr-token" {
+		t.Fatalf("ambient ECR auth = %+v, want ambient-ecr-token", auths[crossAccountHost])
+	}
+}
+
+func TestBuildEmptyAmbientECREntryDoesNotBlockEnableECR(t *testing.T) {
+	ecrHost := "232139053174.dkr.ecr.us-gov-west-1.amazonaws.com"
+	otherHost := "other.registry.example.com"
+	writeAmbientDockerConfig(t, map[string]any{
+		"auths": map[string]any{
+			ecrHost:   map[string]any{},
+			otherHost: map[string]any{},
+		},
+		"credHelpers": map[string]string{
+			ecrHost:   "ecr-login",
+			otherHost: "custom-helper",
+		},
+	})
+
+	runner := &fakeRunner{outputs: map[string]string{"aws": "fresh-ecr-token"}}
+	res, err := Build(
+		context.Background(),
+		[]string{ecrHost + "/app/api:v1"},
+		nil,
+		Options{EnableECR: true, Runner: runner},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("Build error: %v", err)
+	}
+	defer res.Cleanup()
+
+	if got := runner.countCalls("aws"); got != 1 {
+		t.Fatalf("aws called %d times, want 1", got)
+	}
+	auths := readAuths(t, res.Dir)
+	if got := auths[ecrHost]; got.Username != "AWS" || got.Password != "fresh-ecr-token" {
+		t.Fatalf("expected EnableECR to populate empty ambient entry, got %+v", got)
+	}
+
+	raw := readRawDockerConfig(t, res.Dir)
+	var credHelpers map[string]string
+	if err := json.Unmarshal(raw["credHelpers"], &credHelpers); err != nil {
+		t.Fatalf("unmarshal credHelpers: %v", err)
+	}
+	if _, stillPresent := credHelpers[ecrHost]; stillPresent {
+		t.Fatalf("credHelpers still shadows resolved ECR host %s: %v", ecrHost, credHelpers)
+	}
+	if credHelpers[otherHost] != "custom-helper" {
+		t.Fatalf("credHelpers dropped helper for unresolved empty-auth host %s: %v", otherHost, credHelpers)
+	}
+}
+
+func TestBuildSecretOverridesAmbientAuth(t *testing.T) {
+	ecrHost := "232139053174.dkr.ecr.us-gov-west-1.amazonaws.com"
+	garHost := "gcr.io"
+	writeAmbientDockerConfig(t, map[string]any{
+		"auths": map[string]DockerAuth{
+			ecrHost: newAuth("AWS", "ambient-ecr-token"),
+			garHost: newAuth("oauth2accesstoken", "ambient-gar-token"),
+		},
+	})
+
+	secretAuths := map[string]DockerAuth{
+		ecrHost: newAuth("secret-ecr-user", "secret-ecr-pass"),
+		garHost: newAuth("secret-gar-user", "secret-gar-pass"),
+	}
+	runner := &fakeRunner{errs: map[string]error{
+		"aws":    errors.New("aws should not be called"),
+		"gcloud": errors.New("gcloud should not be called"),
+	}}
+
+	res, err := Build(
+		context.Background(),
+		[]string{ecrHost + "/app:1", garHost + "/p/a:1"},
+		secretAuths,
+		Options{EnableECR: true, EnableGcloud: true, Runner: runner},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("Build error: %v", err)
+	}
+	defer res.Cleanup()
+
+	if runner.countCalls("aws") != 0 || runner.countCalls("gcloud") != 0 {
+		t.Fatalf("expected no CLI calls when cluster secrets cover all hosts, got %+v", runner.calls)
+	}
+	auths := readAuths(t, res.Dir)
+	if auths[ecrHost].Username != "secret-ecr-user" || auths[ecrHost].Password != "secret-ecr-pass" {
+		t.Fatalf("secret should override ambient ECR auth, got %+v", auths[ecrHost])
+	}
+	if auths[garHost].Username != "secret-gar-user" || auths[garHost].Password != "secret-gar-pass" {
+		t.Fatalf("secret should override ambient GAR auth, got %+v", auths[garHost])
+	}
+}
+
+func TestBuildPreservesAmbientGARAuthAndFillsEmptyEntries(t *testing.T) {
+	writeAmbientDockerConfig(t, map[string]any{
+		"auths": map[string]any{
+			"gcr.io":                     newAuth("_json_key", "ambient-gcr-key"),
+			"us-central1-docker.pkg.dev": map[string]any{},
+		},
+		"credHelpers": map[string]string{
+			"gcr.io":                     "gcloud",
+			"us-central1-docker.pkg.dev": "gcloud",
+		},
+	})
+
+	runner := &fakeRunner{outputs: map[string]string{"gcloud": "fresh-gar-token"}}
+	var logBuf bytes.Buffer
+	logger := log.NewWithWriter(&logBuf, log.LevelDebug)
+
+	images := []string{
+		"gcr.io/p/a:1",
+		"us-central1-docker.pkg.dev/p/r/b:2",
+	}
+	res, err := Build(context.Background(), images, nil, Options{EnableGcloud: true, Runner: runner}, logger)
+	if err != nil {
+		t.Fatalf("Build error: %v", err)
+	}
+	defer res.Cleanup()
+
+	if got := runner.countCalls("gcloud"); got != 1 {
+		t.Fatalf("gcloud called %d times, want 1", got)
+	}
+	auths := readAuths(t, res.Dir)
+	if got := auths["gcr.io"]; got.Username != "_json_key" || got.Password != "ambient-gcr-key" {
+		t.Fatalf("ambient gcr.io auth was overwritten: got %+v", got)
+	}
+	if got := auths["us-central1-docker.pkg.dev"]; got.Username != "oauth2accesstoken" || got.Password != "fresh-gar-token" {
+		t.Fatalf("empty ambient GAR entry was not populated: got %+v", got)
+	}
+
+	raw := readRawDockerConfig(t, res.Dir)
+	if _, stillHasHelpers := raw["credHelpers"]; stillHasHelpers {
+		t.Fatalf("expected all resolved credHelpers to be stripped, got %s", raw["credHelpers"])
+	}
+	if !strings.Contains(logBuf.String(), "registry: preserving ambient credentials for gcr.io") {
+		t.Fatalf("expected debug log for preserved gcr.io credentials, got:\n%s", logBuf.String())
+	}
+}
+
+func TestBuildSkipsGcloudWhenAllGARHostsCoveredByAmbientAuth(t *testing.T) {
+	writeAmbientDockerConfig(t, map[string]any{
+		"auths": map[string]DockerAuth{
+			"gcr.io": newAuth("_json_key", "ambient-gcr-key"),
+		},
+	})
+
+	runner := &fakeRunner{errs: map[string]error{"gcloud": errors.New("gcloud should not be called")}}
+	res, err := Build(context.Background(), []string{"gcr.io/p/a:1"}, nil, Options{EnableGcloud: true, Runner: runner}, nil)
+	if err != nil {
+		t.Fatalf("Build error: %v", err)
+	}
+	defer res.Cleanup()
+
+	if got := runner.countCalls("gcloud"); got != 0 {
+		t.Fatalf("gcloud called %d times, want 0", got)
+	}
+	if len(res.Warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", res.Warnings)
+	}
+	auths := readAuths(t, res.Dir)
+	if auths["gcr.io"].Password != "ambient-gcr-key" {
+		t.Fatalf("ambient gcr.io auth = %+v, want ambient-gcr-key", auths["gcr.io"])
 	}
 }

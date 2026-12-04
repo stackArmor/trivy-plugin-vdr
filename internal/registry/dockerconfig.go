@@ -18,7 +18,7 @@ type DockerConfig struct {
 type DockerAuth struct {
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
-	Auth     string `json:"auth"`
+	Auth     string `json:"auth,omitempty"`
 }
 
 // newAuth builds a DockerAuth with the Auth field populated from username/password.
@@ -60,6 +60,13 @@ func normalizeAuth(a DockerAuth) DockerAuth {
 	return a
 }
 
+// hasCredentials reports whether a carries actual static credentials (non-empty
+// Auth after normalization) rather than an empty placeholder such as `{}` left
+// behind by Docker credential helpers.
+func hasCredentials(a DockerAuth) bool {
+	return strings.TrimSpace(normalizeAuth(a).Auth) != ""
+}
+
 // ParseDockerConfigJSON parses the body of a kubernetes.io/dockerconfigjson
 // Secret (the ".dockerconfigjson" data key) into host -> DockerAuth.
 func ParseDockerConfigJSON(data []byte) (map[string]DockerAuth, error) {
@@ -83,7 +90,12 @@ func ParseDockerCfg(data []byte) (map[string]DockerAuth, error) {
 func normalizeAuths(in map[string]DockerAuth) map[string]DockerAuth {
 	out := make(map[string]DockerAuth, len(in))
 	for key, auth := range in {
-		out[normalizeHost(key)] = normalizeAuth(auth)
+		host := normalizeHost(key)
+		norm := normalizeAuth(auth)
+		if existing, ok := out[host]; ok && hasCredentials(existing) && !hasCredentials(norm) {
+			continue
+		}
+		out[host] = norm
 	}
 	return out
 }

@@ -50,10 +50,18 @@ type Result struct {
 	Credentials map[string]DockerAuth
 }
 
-// Build merges k8s secret credentials with cloud-CLI tokens for the registries
-// referenced by images, writes a Docker config.json to a temp dir, and returns
-// the dir for use as DOCKER_CONFIG. Failures of optional sources are recorded
-// as warnings rather than errors.
+// Build merges ambient Docker config, k8s secret credentials, and cloud-CLI
+// tokens for the registries referenced by images, writes a Docker config.json
+// to a temp dir, and returns the dir for use as DOCKER_CONFIG.
+//
+// Credential precedence per registry host:
+//  1. Cluster secrets (secretAuths, e.g. k8s imagePullSecrets)
+//  2. Populated static credentials from ambient $DOCKER_CONFIG/config.json
+//     (empty placeholders such as `{}` left by credHelpers do not block
+//     cloud-CLI authentication)
+//  3. Cloud-CLI tokens (EnableGcloud / EnableECR)
+//
+// Failures of optional sources are recorded as warnings rather than errors.
 func Build(ctx context.Context, images []string, secretAuths map[string]DockerAuth, opts Options, logger *log.Logger) (Result, error) {
 	runner := opts.Runner
 	if runner == nil {
@@ -67,13 +75,26 @@ func Build(ctx context.Context, images []string, secretAuths map[string]DockerAu
 	}
 
 	auths := make(map[string]DockerAuth, len(ambientAuths)+len(secretAuths))
+	ambientHosts := make(map[string]struct{}, len(ambientAuths))
 	for host, auth := range ambientAuths {
+		auth = normalizeAuth(auth)
 		auths[host] = auth
+		if hasCredentials(auth) {
+			ambientHosts[host] = struct{}{}
+		}
 	}
 	secretHosts := make(map[string]struct{}, len(secretAuths))
 	for host, auth := range secretAuths {
 		host = normalizeHost(host)
-		auths[host] = normalizeAuth(auth)
+		auth = normalizeAuth(auth)
+		if !hasCredentials(auth) {
+			if existing, ok := auths[host]; ok && hasCredentials(existing) {
+				continue
+			}
+			auths[host] = auth
+			continue
+		}
+		auths[host] = auth
 		secretHosts[host] = struct{}{}
 	}
 
@@ -96,41 +117,61 @@ func Build(ctx context.Context, images []string, secretAuths map[string]DockerAu
 	}
 
 	if needGAR && opts.EnableGcloud {
-		args := []string{"auth", "print-access-token"}
-		if opts.GCPImpersonateServiceAccount != "" {
-			args = append(args, "--impersonate-service-account", opts.GCPImpersonateServiceAccount)
+		var unresolvedGARHosts []string
+		for _, host := range sortedSetKeys(garHosts) {
+			if _, exists := secretHosts[host]; exists {
+				continue // explicit cluster secret wins
+			}
+			if _, exists := ambientHosts[host]; exists {
+				logger.Debug("registry: preserving ambient credentials for %s", host)
+				continue
+			}
+			unresolvedGARHosts = append(unresolvedGARHosts, host)
 		}
-		token, err := runToken(ctx, runner, "gcloud", args...)
-		if err != nil {
-			warnings = append(warnings, "Google Artifact Registry auth unavailable: "+cliError("gcloud", err))
-		} else {
-			for host := range garHosts {
-				if _, exists := secretHosts[host]; exists {
-					continue // explicit cluster secret wins
+		if len(unresolvedGARHosts) > 0 {
+			args := []string{"auth", "print-access-token"}
+			if opts.GCPImpersonateServiceAccount != "" {
+				args = append(args, "--impersonate-service-account", opts.GCPImpersonateServiceAccount)
+			}
+			token, err := runToken(ctx, runner, "gcloud", args...)
+			if err != nil {
+				warnings = append(warnings, "Google Artifact Registry auth unavailable: "+cliError("gcloud", err))
+			} else {
+				for _, host := range unresolvedGARHosts {
+					auths[host] = newAuth("oauth2accesstoken", token)
+					logger.Debug("registry: configured gcloud credentials for %s", host)
 				}
-				auths[host] = newAuth("oauth2accesstoken", token)
-				logger.Debug("registry: configured gcloud credentials for %s", host)
 			}
 		}
 	}
 
 	if opts.EnableECR {
-		env, err := awsRoleEnv(ctx, runner, opts.AWSProfile, opts.AWSRoleARN)
-		if err != nil {
-			warnings = append(warnings, "AWS role assumption unavailable: "+cliError("aws", err))
-		}
+		var unresolvedECRHosts []string
 		for _, host := range sortedKeys(ecrHosts) {
 			if _, exists := secretHosts[host]; exists {
+				continue // explicit cluster secret wins
+			}
+			if _, exists := ambientHosts[host]; exists {
+				logger.Debug("registry: preserving ambient credentials for %s", host)
 				continue
 			}
-			region := ecrHosts[host]
-			token, err := runTokenWithEnv(ctx, runner, env, "aws", "ecr", "get-login-password", "--region", region)
+			unresolvedECRHosts = append(unresolvedECRHosts, host)
+		}
+		if len(unresolvedECRHosts) > 0 {
+			env, err := awsRoleEnv(ctx, runner, opts.AWSProfile, opts.AWSRoleARN)
 			if err != nil {
-				warnings = append(warnings, "AWS ECR auth unavailable for "+host+": "+cliError("aws", err))
-				continue
+				warnings = append(warnings, "AWS role assumption unavailable: "+cliError("aws", err))
 			}
-			auths[host] = newAuth("AWS", token)
-			logger.Debug("registry: configured ECR credentials for %s", host)
+			for _, host := range unresolvedECRHosts {
+				region := ecrHosts[host]
+				token, err := runTokenWithEnv(ctx, runner, env, "aws", "ecr", "get-login-password", "--region", region)
+				if err != nil {
+					warnings = append(warnings, "AWS ECR auth unavailable for "+host+": "+cliError("aws", err))
+					continue
+				}
+				auths[host] = newAuth("AWS", token)
+				logger.Debug("registry: configured ECR credentials for %s", host)
+			}
 		}
 	}
 
@@ -236,9 +277,9 @@ func dropResolvedCredHelpers(out map[string]json.RawMessage, auths map[string]Do
 		return err
 	}
 	changed := false
-	for host := range auths {
-		if _, exists := helpers[host]; exists {
-			delete(helpers, host)
+	for helperHost := range helpers {
+		if auth, exists := auths[normalizeHost(helperHost)]; exists && hasCredentials(auth) {
+			delete(helpers, helperHost)
 			changed = true
 		}
 	}
@@ -345,6 +386,15 @@ func errIsNotFound(err error) bool {
 }
 
 func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sortedSetKeys(m map[string]struct{}) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)

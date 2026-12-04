@@ -62,6 +62,34 @@ func TestNewAuth(t *testing.T) {
 	}
 }
 
+func TestHasCredentials(t *testing.T) {
+	if hasCredentials(DockerAuth{}) {
+		t.Fatal("empty DockerAuth should not have credentials")
+	}
+	if hasCredentials(DockerAuth{Auth: "   "}) {
+		t.Fatal("whitespace-only Auth should not have credentials")
+	}
+	if !hasCredentials(DockerAuth{Username: "u", Password: "p"}) {
+		t.Fatal("username/password DockerAuth should have credentials")
+	}
+	if !hasCredentials(newAuth("AWS", "tok")) {
+		t.Fatal("newAuth DockerAuth should have credentials")
+	}
+}
+
+func TestNormalizeAuthsPrefersPopulatedOverEmptyAlias(t *testing.T) {
+	in := map[string]DockerAuth{
+		"https://gcr.io": newAuth("u", "p"),
+		"gcr.io":         {},
+	}
+	for i := 0; i < 20; i++ {
+		got := normalizeAuths(in)
+		if got["gcr.io"].Password != "p" {
+			t.Fatalf("empty alias overwrote populated entry: %+v", got["gcr.io"])
+		}
+	}
+}
+
 func keys(m map[string]DockerAuth) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
