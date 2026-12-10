@@ -47,6 +47,8 @@ type TrivyRunner struct {
 	Binary          string
 	ImageSrc        string
 	GoBinaryFilter  *GoBinaryFilter
+	ModuleDir       string
+	RuntimeMatcher  *RuntimeMatcher
 	CacheDir        string
 	DockerConfigDir string
 	// RegistryAuths provides normalized host-scoped credentials. Each image scan
@@ -77,6 +79,9 @@ type TrivyRunner struct {
 	// workerCaches, when non-nil, hands out an isolated cache directory per scan
 	// so concurrent scans don't contend on a shared scan-cache lock.
 	workerCaches *workerCachePool
+	// moduleDisabled, when non-nil and set to true, disables --module-dir for
+	// the remainder of the run after a WASM module load/flag compatibility error.
+	moduleDisabled *atomic.Bool
 }
 
 // WithSelfHeal returns a copy of the runner with one-shot cache self-healing
@@ -84,6 +89,24 @@ type TrivyRunner struct {
 func (r TrivyRunner) WithSelfHeal() TrivyRunner {
 	r.healOnce = &sync.Once{}
 	return r
+}
+
+// WithRuntimeFailSafe returns a copy of the runner with shared WASM module
+// fail-safe state: if Trivy rejects --module-dir or fails to load the WASM
+// module, subsequent scans automatically fall back without --module-dir.
+func (r TrivyRunner) WithRuntimeFailSafe() TrivyRunner {
+	r.moduleDisabled = &atomic.Bool{}
+	return r
+}
+
+// SupportsModuleDir probes `trivy image --help` to verify that the installed
+// Trivy binary supports the --module-dir flag before enabling WASM modules.
+func (r TrivyRunner) SupportsModuleDir(ctx context.Context) bool {
+	stdout, stderr, err := r.commandRunner().Run(ctx, r.binary(), "image", "--help")
+	if err != nil {
+		return false
+	}
+	return bytes.Contains(stdout, []byte("--module-dir")) || bytes.Contains(stderr, []byte("--module-dir"))
 }
 
 func (r TrivyRunner) binary() string {
@@ -224,6 +247,35 @@ func (r TrivyRunner) healAndRescan(ctx context.Context, cacheDir, image string, 
 }
 
 func (r TrivyRunner) scanOnce(ctx context.Context, cacheDir, image string, timeout time.Duration, options ScanImageOptions) ([]model.Finding, error) {
+	useModuleDir := r.ModuleDir != "" && (r.moduleDisabled == nil || !r.moduleDisabled.Load())
+	stdout, stderr, err := r.runTrivyImage(ctx, cacheDir, image, timeout, options, useModuleDir)
+	if err != nil && useModuleDir && looksLikeWASMModuleError(fmt.Errorf("%w: %s", err, string(stderr))) {
+		if r.moduleDisabled == nil || r.moduleDisabled.CompareAndSwap(false, true) {
+			if r.Logger != nil {
+				r.Logger.Warn("runtime WASM module incompatible with installed Trivy (%s); retrying without --module-dir and disabling for remaining scans", string(bytes.TrimSpace(stderr)))
+			}
+		}
+		stdout, stderr, err = r.runTrivyImage(ctx, cacheDir, image, timeout, options, false)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("trivy image scan failed for %q: %w: %s", image, err, string(bytes.TrimSpace(stderr)))
+	}
+
+	var report trivyReport
+	if err := json.Unmarshal(stdout, &report); err != nil {
+		return nil, fmt.Errorf("parse trivy JSON for %q: %w", image, err)
+	}
+	if r.GoBinaryFilter != nil {
+		r.filterGoBinaryFindings(ctx, image, &report)
+	}
+	findings := report.findings(image)
+	if r.RuntimeMatcher != nil {
+		findings = append(findings, r.RuntimeMatcher.MatchReport(image, &report)...)
+	}
+	return findings, nil
+}
+
+func (r TrivyRunner) runTrivyImage(ctx context.Context, cacheDir, image string, timeout time.Duration, options ScanImageOptions, useModuleDir bool) ([]byte, []byte, error) {
 	imageSrc := r.ImageSrc
 	if imageSrc == "" {
 		imageSrc = "remote"
@@ -235,6 +287,9 @@ func (r TrivyRunner) scanOnce(ctx context.Context, cacheDir, image string, timeo
 	}
 	if r.SkipDBUpdate {
 		args = append(args, "--skip-db-update", "--skip-java-db-update")
+	}
+	if useModuleDir && r.ModuleDir != "" {
+		args = append(args, "--module-dir", r.ModuleDir)
 	}
 	args = append(args, "--image-src", imageSrc, "--skip-version-check", "--format", "json", "--scanners", "vuln")
 	if options.Platform != "" {
@@ -260,19 +315,7 @@ func (r TrivyRunner) scanOnce(ctx context.Context, cacheDir, image string, timeo
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
-	stdout, stderr, err := r.imageCommandRunner(image).Run(ctx, r.binary(), args...)
-	if err != nil {
-		return nil, fmt.Errorf("trivy image scan failed for %q: %w: %s", image, err, string(bytes.TrimSpace(stderr)))
-	}
-
-	var report trivyReport
-	if err := json.Unmarshal(stdout, &report); err != nil {
-		return nil, fmt.Errorf("parse trivy JSON for %q: %w", image, err)
-	}
-	if r.GoBinaryFilter != nil {
-		r.filterGoBinaryFindings(ctx, image, &report)
-	}
-	return report.findings(image), nil
+	return r.imageCommandRunner(image).Run(ctx, r.binary(), args...)
 }
 
 // useOCIVEX reports whether image opted into OCI CycloneDX VEX lookup. VEX is
@@ -904,6 +947,7 @@ type trivyResult struct {
 	Vulnerabilities  []trivyVulnerability   `json:"Vulnerabilities"`
 	ModifiedFindings []trivyModifiedFinding `json:"ExperimentalModifiedFindings"`
 	Packages         []trivyPackage         `json:"Packages"`
+	CustomResources  []trivyCustomResource  `json:"CustomResources"`
 	Target           string                 `json:"Target"`
 	Class            string                 `json:"Class"`
 	Type             string                 `json:"Type"`

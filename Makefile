@@ -1,10 +1,16 @@
-.PHONY: build govulncheck test install-local chain-catalog
+.PHONY: build runtime-wasm verify-runtime-wasm govulncheck test install-local chain-catalog
 
 BINARY := vdr
 PLUGIN_VERSION := $(shell awk '/^version:/ {print $$2; exit}' plugin.yaml)
 VERSION_LDFLAG := -X github.com/stackArmor/trivy-plugin-vdr/internal/buildinfo.PluginVersion=$(PLUGIN_VERSION)
 
-build:
+runtime-wasm:
+	./scripts/fetch-runtime-wasm.sh
+
+verify-runtime-wasm:
+	./scripts/fetch-runtime-wasm.sh internal/scanner/runtimewasm/trivy-runtime-detector-analyzer.wasm --verify-only
+
+build: verify-runtime-wasm
 	go build -ldflags "$(VERSION_LDFLAG)" -o $(BINARY) ./cmd/vdr
 
 test:

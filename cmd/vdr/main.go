@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -122,7 +123,7 @@ func runK8sCompliance(ctx context.Context, cfg config.Config, logger *log.Logger
 		logger.Warn("%s", warning)
 	}
 
-	scannerVersion, scannerMetadata, versionErr := (scanner.TrivyRunner{CacheDir: cfg.CacheDir}).VersionMetadata(ctx)
+	scannerVersion, scannerMetadata, versionErr := (scanner.TrivyRunner{Binary: cfg.TrivyBinary, CacheDir: cfg.CacheDir}).VersionMetadata(ctx)
 	var scannerMetadataPtr *model.ScannerMetadata
 	if versionErr != nil {
 		scannerVersion = "unknown"
@@ -726,6 +727,7 @@ func runImage(ctx context.Context, cfg config.Config, logger *log.Logger, stdout
 
 func scanAndReport(ctx context.Context, cfg config.Config, logger *log.Logger, stdout io.Writer, inventory *model.Inventory, warnings []string, dockerConfigDir string, registryAuths map[string]registry.DockerAuth, exposures map[model.ResourceRef]model.Exposure) error {
 	trivyRunner := scanner.TrivyRunner{
+		Binary:           cfg.TrivyBinary,
 		ImageSrc:         cfg.ImageSrc,
 		CacheDir:         cfg.CacheDir,
 		DockerConfigDir:  dockerConfigDir,
@@ -746,7 +748,34 @@ func scanAndReport(ctx context.Context, cfg config.Config, logger *log.Logger, s
 		logger.Info("databases ready")
 		trivyRunner.SkipDBUpdate = true
 	}
-	trivyRunner = trivyRunner.WithSelfHeal()
+	if cfg.RuntimeWASM {
+		if !trivyRunner.SupportsModuleDir(ctx) {
+			logger.Warn("installed Trivy binary does not advertise --module-dir; skipping bundled runtime WASM detector")
+		} else {
+			moduleDir, cleanupModules, modErr := scanner.PrepareRuntimeModuleDir("")
+			if modErr != nil {
+				logger.Warn("could not prepare bundled runtime WASM module (%v); continuing without unpackaged runtime detection", modErr)
+				warnings = append(warnings, fmt.Sprintf("runtime WASM module setup failed: %v", modErr))
+			} else {
+				defer cleanupModules()
+				trivyRunner.ModuleDir = moduleDir
+				idx, idxErr := scanner.LoadRuntimeAdvisoryIndex(ctx, cfg.CacheDir, scanner.RuntimeAdvisoryOptions{
+					ForceRefresh: cfg.RefreshEnrichment,
+					Logger:       logger,
+				})
+				if idxErr != nil {
+					logger.Warn("could not load runtime advisories (%v); continuing without unpackaged runtime matching", idxErr)
+					warnings = append(warnings, fmt.Sprintf("runtime advisory load failed: %v", idxErr))
+				} else {
+					trivyRunner.RuntimeMatcher = scanner.NewRuntimeMatcher(idx)
+					defer trivyRunner.RuntimeMatcher.LogSummary(logger)
+					logger.Info("runtime WASM detector enabled (%d OpenJDK advisories from Trivy DB, %d Node.js advisories from %s)",
+						idx.JDKAdvisoryCount(), idx.NodeAdvisoryCount(), idx.NodeSource())
+				}
+			}
+		}
+	}
+	trivyRunner = trivyRunner.WithSelfHeal().WithRuntimeFailSafe()
 	// For parallel scans, give each worker an isolated cache directory (databases
 	// hardlinked from the shared cache, private scan cache) so concurrent scans
 	// don't deadlock on Trivy's shared cache lock.
@@ -762,6 +791,7 @@ func scanAndReport(ctx context.Context, cfg config.Config, logger *log.Logger, s
 	}
 
 	logger.Info("scanning %d images with Trivy (%d parallel)", len(inventory.Images), cfg.ParallelScans)
+	scanStart := time.Now()
 	findings, scanWarnings, err := scanner.ScanInventoryWithOptions(ctx, inventory, trivyRunner, scanner.ScanOptions{
 		Timeout:             cfg.Timeout,
 		ParallelScans:       cfg.ParallelScans,
@@ -791,7 +821,7 @@ func scanAndReport(ctx context.Context, cfg config.Config, logger *log.Logger, s
 			}
 		}
 	}
-	logger.Info("scan complete: %d findings, %d images failed, %d images skipped", len(findings), scanFailures, len(skippedImages))
+	logger.Info("scan complete in %s: %d findings, %d images failed, %d images skipped", time.Since(scanStart).Round(time.Millisecond), len(findings), scanFailures, len(skippedImages))
 
 	if !cfg.SkipEnrichment && !cfg.ScanReachabilityOnly {
 		logger.Info("enriching findings with EPSS and vulnrichment data")
@@ -872,7 +902,7 @@ func reportInventory(ctx context.Context, cfg config.Config, logger *log.Logger,
 	if bundle := diagnostics.FromContext(ctx); bundle != nil {
 		bundle.AddJSON("scan/scoring-config.json", scoringConfig)
 	}
-	scannerVersion, scannerMetadata, versionErr := (scanner.TrivyRunner{CacheDir: cfg.CacheDir}).VersionMetadata(ctx)
+	scannerVersion, scannerMetadata, versionErr := (scanner.TrivyRunner{Binary: cfg.TrivyBinary, CacheDir: cfg.CacheDir}).VersionMetadata(ctx)
 	var scannerMetadataPtr *model.ScannerMetadata
 	if versionErr != nil {
 		scannerVersion = "unknown"

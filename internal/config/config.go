@@ -80,7 +80,9 @@ type Config struct {
 	CacheDir                     string
 	Timeout                      time.Duration
 	ImageSrc                     string
+	TrivyBinary                  string
 	GoBinaryFilter               bool
+	RuntimeWASM                  bool
 	ParallelScans                int
 	CacheCleanup                 string
 	CacheMinFreeGB               int
@@ -242,7 +244,9 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	fs.StringVar(&timeout, "timeout", timeout, "scan timeout")
 	fs.StringVar(&timeout, "t", timeout, "alias for --timeout")
 	fs.StringVar(&cfg.ImageSrc, "image-src", cfg.ImageSrc, "Trivy image source")
+	fs.StringVar(&cfg.TrivyBinary, "trivy-binary", cfg.TrivyBinary, "path to the Trivy binary (defaults to trivy on PATH)")
 	fs.BoolVar(&cfg.GoBinaryFilter, "go-binary-filter", cfg.GoBinaryFilter, "omit Go binary findings when govulncheck confirms vulnerable code is absent or the platform is unaffected")
+	fs.BoolVar(&cfg.RuntimeWASM, "runtime-wasm", cfg.RuntimeWASM, "enable bundled WASM analyzer for unpackaged OpenJDK and Node.js runtime detection")
 	fs.IntVar(&cfg.ParallelScans, "parallel-scans", cfg.ParallelScans, "maximum concurrent image scans")
 	fs.StringVar(&cfg.CacheCleanup, "cache-cleanup", cfg.CacheCleanup, "Trivy scan cache cleanup policy: auto, always, or never")
 	fs.IntVar(&cfg.CacheMinFreeGB, "cache-min-free-gb", cfg.CacheMinFreeGB, "minimum free disk space in GB before auto cache cleanup")
@@ -429,12 +433,14 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 			return Config{}, errors.New("--format cyclonedx is not supported for source k8s-compliance; use table or json")
 		}
 		cfg.GoBinaryFilter = false
+		cfg.RuntimeWASM = false
 	}
 	if cfg.ReachabilityOnly {
 		if goBinaryFilterSet && cfg.GoBinaryFilter {
 			return Config{}, errors.New("--go-binary-filter requires an image scan")
 		}
 		cfg.GoBinaryFilter = false
+		cfg.RuntimeWASM = false
 		if cfg.ScanReachabilityOnly {
 			return Config{}, errors.New("--reachability-only cannot be used with --scan-reachability-only")
 		}
@@ -700,6 +706,7 @@ func Default() Config {
 		Timeout:               30 * time.Minute,
 		ImageSrc:              "remote",
 		GoBinaryFilter:        true,
+		RuntimeWASM:           true,
 		ParallelScans:         5,
 		CacheCleanup:          CacheCleanupAuto,
 		CacheMinFreeGB:        10,
