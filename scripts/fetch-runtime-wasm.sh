@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # Pinned release of https://github.com/vennemp/trivy-runtime-detector (analyzer-only build).
-RUNTIME_WASM_VERSION="${RUNTIME_WASM_VERSION:-v0.2.0}"
+RUNTIME_WASM_VERSION="${RUNTIME_WASM_VERSION:-v0.1.0}"
 RUNTIME_WASM_REPO="${RUNTIME_WASM_REPO:-vennemp/trivy-runtime-detector}"
 RUNTIME_WASM_ASSET="trivy-runtime-detector-analyzer.wasm"
-RUNTIME_WASM_SHA256="${RUNTIME_WASM_SHA256:-fa0a37a15d3257d28afb06c3b5c345b0c9cc1f909163528160a85237c49b1e93}"
+RUNTIME_WASM_SHA256="${RUNTIME_WASM_SHA256:-b6160941963ec264bc9f7f20d076a13f7b2f28ab6e87b831f23cc763ee918b4c}"
 
 DEST="${1:-internal/scanner/runtimewasm/${RUNTIME_WASM_ASSET}}"
 URL="https://github.com/${RUNTIME_WASM_REPO}/releases/download/${RUNTIME_WASM_VERSION}/${RUNTIME_WASM_ASSET}"
