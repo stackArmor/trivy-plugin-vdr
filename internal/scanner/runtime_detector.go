@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -32,10 +33,12 @@ type trivyCustomResource struct {
 }
 
 type jdkReleaseResourceData struct {
-	Version        string `json:"version"`
-	JavaVersion    string `json:"java_version"`
-	RuntimeVersion string `json:"runtime_version"`
-	Implementor    string `json:"implementor"`
+	Version            string   `json:"version"`
+	JavaVersion        string   `json:"java_version"`
+	RuntimeVersion     string   `json:"runtime_version"`
+	Implementor        string   `json:"implementor"`
+	ImplementorVersion string   `json:"implementor_version"`
+	Modules            []string `json:"modules"`
 }
 
 // PrepareRuntimeModuleDir writes the embedded runtime detector WASM module
@@ -162,6 +165,7 @@ type RuntimeAdvisoryOptions struct {
 type RuntimeAdvisoryIndex struct {
 	jdkUpstream       []jdkAdvisory
 	jdkDebianFallback map[string][]jdkAdvisory
+	jdkCorretto       map[string][]jdkAdvisory
 
 	nodeAdvisories  []nodeAdvisory
 	nodeFromTrivyDB bool
@@ -190,6 +194,7 @@ func LoadRuntimeAdvisoryIndex(ctx context.Context, cacheDir string, opts Runtime
 
 	idx := &RuntimeAdvisoryIndex{
 		jdkDebianFallback: make(map[string][]jdkAdvisory),
+		jdkCorretto:       make(map[string][]jdkAdvisory),
 		vulns:             make(map[string]dbVulnerability),
 	}
 
@@ -285,6 +290,80 @@ func LoadRuntimeAdvisoryIndex(ctx context.Context, cacheDir string, opts Runtime
 					return list[i].VulnerabilityID < list[j].VulnerabilityID
 				})
 				idx.jdkDebianFallback[line.major] = list
+			}
+		}
+
+		// 2b. Amazon Corretto vendor advisories from AL2023 (preferred) + AL2 (historical).
+		for _, line := range []struct {
+			major string
+			pkg   string
+		}{
+			{"8", "java-1.8.0-amazon-corretto"},
+			{"11", "java-11-amazon-corretto"},
+			{"17", "java-17-amazon-corretto"},
+			{"21", "java-21-amazon-corretto"},
+			{"22", "java-22-amazon-corretto"},
+			{"23", "java-23-amazon-corretto"},
+			{"24", "java-24-amazon-corretto"},
+			{"25", "java-25-amazon-corretto"},
+			{"26", "java-26-amazon-corretto"},
+			{"27", "java-27-amazon-corretto"},
+		} {
+			byCVE := make(map[string]jdkAdvisory)
+			for _, osBucket := range []string{"amazon linux 2023", "amazon linux 2"} {
+				root := tx.Bucket([]byte(osBucket))
+				if root == nil {
+					continue
+				}
+				pkgBucket := root.Bucket([]byte(line.pkg))
+				if pkgBucket == nil {
+					continue
+				}
+				ds := readDataSource(osBucket)
+				if ds == nil {
+					ds = &trivyDataSource{
+						ID:   "amazon",
+						Name: "Amazon Linux Security Center",
+						URL:  "https://alas.aws.amazon.com/",
+					}
+				}
+				_ = pkgBucket.ForEach(func(cveKey, val []byte) error {
+					if len(val) == 0 {
+						return nil
+					}
+					cveID := string(cveKey)
+					if _, exists := byCVE[cveID]; exists {
+						return nil
+					}
+					var raw dbRawAdvisory
+					if json.Unmarshal(val, &raw) != nil || raw.FixedVersion == "" {
+						return nil
+					}
+					cv, ok := parseCorrettoRPMVersion(raw.FixedVersion)
+					if !ok {
+						return nil
+					}
+					byCVE[cveID] = jdkAdvisory{
+						VulnerabilityID: cveID,
+						VendorIDs:       raw.VendorIDs,
+						Severity:        raw.Severity,
+						Status:          raw.Status,
+						FixedVersion:    cv.String(),
+						DataSource:      ds,
+					}
+					cveIDs[cveID] = struct{}{}
+					return nil
+				})
+			}
+			if len(byCVE) > 0 {
+				list := make([]jdkAdvisory, 0, len(byCVE))
+				for _, adv := range byCVE {
+					list = append(list, adv)
+				}
+				sort.Slice(list, func(i, j int) bool {
+					return list[i].VulnerabilityID < list[j].VulnerabilityID
+				})
+				idx.jdkCorretto[line.major] = list
 			}
 		}
 
@@ -630,17 +709,37 @@ func (m *RuntimeMatcher) MatchReport(image string, report *trivyReport) []model.
 					continue
 				}
 				key := filePath + "@" + data.Version
+				if data.ImplementorVersion != "" {
+					key += "@" + data.ImplementorVersion
+				}
 				if seenJDKTargetVer[key] {
 					continue
 				}
 				seenJDKTargetVer[key] = true
 
-				if nativeJDK.shouldYield(filePath, data.Version, m.index.hasUpstreamJDKAdvisories()) {
+				installedVer := data.Version
+				var advisories []jdkAdvisory
+				var correttoVer correttoVersion
+				useCorretto := false
+				if cv, ok := parseCorrettoRelease(data); ok {
+					if cAdvs := m.index.jdkCorretto[strconv.Itoa(cv.Major)]; len(cAdvs) > 0 {
+						useCorretto = true
+						correttoVer = cv
+						installedVer = cv.String()
+						advisories = cAdvs
+					}
+				}
+				if !useCorretto {
+					advisories = m.index.jdkAdvisoriesForVersion(data.Version)
+				}
+
+				if nativeJDK.shouldYield(filePath, data.Version, m.index.hasUpstreamJDKAdvisories()) ||
+					nativeJDK.shouldYield(filePath, installedVer, m.index.hasUpstreamJDKAdvisories()) {
 					m.recordDetection(RuntimeDetection{
 						Runtime:        "jdk",
 						Image:          image,
 						FilePath:       filePath,
-						Version:        data.Version,
+						Version:        installedVer,
 						Detail:         data.Implementor,
 						YieldedToTrivy: true,
 					})
@@ -648,18 +747,26 @@ func (m *RuntimeMatcher) MatchReport(image string, report *trivyReport) []model.
 				}
 
 				major := jdkMajorVersion(data.Version)
-				advisories := m.index.jdkAdvisoriesForVersion(data.Version)
 				addedForRuntime := 0
 				dedupedForRuntime := 0
 				for _, adv := range advisories {
-					if !isJDKVulnerable(data.Version, adv) {
+					var vulnerable bool
+					if useCorretto {
+						vulnerable = isCorrettoVulnerable(correttoVer, adv)
+					} else {
+						vulnerable = isJDKVulnerable(data.Version, adv)
+					}
+					if !vulnerable {
+						continue
+					}
+					if !jdkModulesMatch(data.Modules, requiredJDKModules(m.index.vulns[adv.VulnerabilityID].Description)) {
 						continue
 					}
 					if osJDKCVEs[major][adv.VulnerabilityID] || nativeJDK.cves[adv.VulnerabilityID] {
 						dedupedForRuntime++
 						continue
 					}
-					out = append(out, m.buildJDKFinding(image, filePath, data.Version, adv))
+					out = append(out, m.buildJDKFinding(image, filePath, installedVer, adv))
 					addedForRuntime++
 				}
 
@@ -667,7 +774,7 @@ func (m *RuntimeMatcher) MatchReport(image string, report *trivyReport) []model.
 					Runtime:  "jdk",
 					Image:    image,
 					FilePath: filePath,
-					Version:  data.Version,
+					Version:  installedVer,
 					Detail:   data.Implementor,
 					Findings: addedForRuntime,
 					Deduped:  dedupedForRuntime,
