@@ -354,3 +354,58 @@ func TestLoadNodeSecurityWGAdvisoriesFetchesAndCaches(t *testing.T) {
 		t.Fatalf("unexpected advisories: %+v", advs)
 	}
 }
+
+func TestCorrettoVendorRevisionAndJlinkModuleFiltering(t *testing.T) {
+	dsAmazon := &trivyDataSource{ID: "amazon", Name: "Amazon Linux Security Center"}
+	idx := &RuntimeAdvisoryIndex{
+		jdkCorretto: map[string][]jdkAdvisory{
+			"8": {{
+				VulnerabilityID: "CVE-2025-21587",
+				FixedVersion:    "8.0.452+9-2",
+				DataSource:      dsAmazon,
+			}},
+			"17": {
+				{VulnerabilityID: "CVE-2026-114938", FixedVersion: "17.0.21.1+2-1", DataSource: dsAmazon},
+				{VulnerabilityID: "CVE-2026-91415", FixedVersion: "17.0.21+10-1", DataSource: dsAmazon},
+			},
+		},
+		vulns: map[string]dbVulnerability{
+			"CVE-2025-21587":  {Severity: "HIGH", Description: "Vulnerability in Oracle Java SE (component: JSSE)."},
+			"CVE-2026-114938": {Severity: "CRITICAL", Description: "Vulnerability in Oracle Java SE (component: Hotspot)."},
+			"CVE-2026-91415":  {Severity: "HIGH", Description: "Vulnerability in Oracle Java SE (component: 2D)."},
+		},
+	}
+
+	m := NewRuntimeMatcher(idx)
+	c8Rev1, _ := json.Marshal(jdkReleaseResourceData{
+		Version: "8.0.452+9", Implementor: "Amazon.com Inc.", ImplementorVersion: "Corretto-8.452.09.1",
+	})
+	c8Rev2, _ := json.Marshal(jdkReleaseResourceData{
+		Version: "8.0.452+9", Implementor: "Amazon.com Inc.", ImplementorVersion: "Corretto-8.452.09.2",
+	})
+	c17Jlink, _ := json.Marshal(jdkReleaseResourceData{
+		Version: "17.0.13+11", Implementor: "Amazon.com Inc.", ImplementorVersion: "Corretto-17.0.13.11.1",
+		Modules: []string{"java.base", "java.logging"},
+	})
+	c17Full, _ := json.Marshal(jdkReleaseResourceData{
+		Version: "17.0.13+11", Implementor: "Amazon.com Inc.", ImplementorVersion: "Corretto-17.0.13.11.1",
+		Modules: []string{"java.base", "java.desktop"},
+	})
+
+	// Corretto 8 rev 1 vulnerable, rev 2 patched
+	if got := m.MatchReport("img/c8:rev1", &trivyReport{Results: []trivyResult{{Class: "custom", CustomResources: []trivyCustomResource{{Type: runtimewasm.ResourceTypeJDK, FilePath: "opt/jdk/release", Data: c8Rev1}}}}}); len(got) != 1 || got[0].InstalledVersion != "8.0.452+9-1" {
+		t.Fatalf("expected c8 rev1 vulnerable, got %+v", got)
+	}
+	if got := m.MatchReport("img/c8:rev2", &trivyReport{Results: []trivyResult{{Class: "custom", CustomResources: []trivyCustomResource{{Type: runtimewasm.ResourceTypeJDK, FilePath: "opt/jdk/release", Data: c8Rev2}}}}}); len(got) != 0 {
+		t.Fatalf("expected c8 rev2 patched (0 findings), got %+v", got)
+	}
+
+	// jlink without java.desktop omits 2D CVE-2026-91415 while keeping Hotspot CVE-2026-114938
+	if got := m.MatchReport("img/c17:jlink", &trivyReport{Results: []trivyResult{{Class: "custom", CustomResources: []trivyCustomResource{{Type: runtimewasm.ResourceTypeJDK, FilePath: "opt/jdk/release", Data: c17Jlink}}}}}); len(got) != 1 || got[0].ID != "CVE-2026-114938" {
+		t.Fatalf("expected jlink to only report Hotspot CVE-2026-114938, got %+v", got)
+	}
+	// full JDK with java.desktop reports both
+	if got := m.MatchReport("img/c17:full", &trivyReport{Results: []trivyResult{{Class: "custom", CustomResources: []trivyCustomResource{{Type: runtimewasm.ResourceTypeJDK, FilePath: "opt/jdk/release", Data: c17Full}}}}}); len(got) != 2 {
+		t.Fatalf("expected full JDK to report 2 findings, got %+v", got)
+	}
+}

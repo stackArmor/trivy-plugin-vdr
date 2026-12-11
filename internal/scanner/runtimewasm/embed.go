@@ -6,7 +6,7 @@ import _ "embed"
 const ModuleName = "trivy-runtime-detector"
 
 // ModuleVersion is the pinned upstream release tag from github.com/vennemp/trivy-runtime-detector.
-const ModuleVersion = "v0.1.0"
+const ModuleVersion = "v0.2.0"
 
 // ResourceTypeJDK is the Trivy CustomResource Type emitted for OpenJDK release files.
 const ResourceTypeJDK = "jdk-release"
