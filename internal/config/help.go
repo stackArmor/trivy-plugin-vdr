@@ -256,7 +256,7 @@ func sourceHelpSections(source string) []helpSection {
 	sections = append(sections,
 		helpSection{
 			title: "Vulnerability scanning",
-			flags: []string{"image-src", "parallel-scans", "timeout", "go-binary-filter"},
+			flags: []string{"image-src", "parallel-scans", "timeout", "go-binary-filter", "runtime-wasm"},
 		},
 		helpSection{
 			title: "Filtering, enrichment, and scoring",

@@ -32,6 +32,9 @@ jobs:
           go-version: stable
           cache: false
 
+      - name: Verify bundled runtime WASM checksum
+        run: make verify-runtime-wasm
+
       - name: Test
         run: go test ./...
 
@@ -77,6 +80,7 @@ jobs:
           version="${RELEASE_TAG#v}"
 
           echo "Building ${GOOS}/${GOARCH} at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          make verify-runtime-wasm
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/stackArmor/trivy-plugin-vdr/internal/buildinfo.PluginVersion=${version}" -o "$bin" ./cmd/vdr
 
           make govulncheck
