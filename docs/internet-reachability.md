@@ -6,7 +6,9 @@
 
 Cloud Run jobs are never counted as internet-reachable. Cloud Run services are evaluated from service ingress settings, IAM policy, and, for load-balancer-only ingress, public HTTP(S) load balancer metadata.
 
-When load-balancer route details are available, JSON output includes informational `exposure.routes` metadata such as forwarding rule, URL map, target proxy, hostnames, paths, rewrites, backend service, selected backend Service port, targetPort, appProtocol, provider-derived backend protocol, backend protocol version, backend TLS, ALPN, and ALPN policy. These fields do not change reachability decisions by themselves.
+When a Cloud Run service is publicly reachable via `ingress: all` (`allUsers` invoker), JSON output includes an `exposure.routes` entry with `kind: "CloudRun"`, the service URI hostname, the serving container port, and backend protocol metadata derived from Cloud Run's HTTP/HTTPS front end: `backendProtocol: "HTTP"`, `backendServicePortProtocol: "TCP"`, and by default `backendProtocolVersion: "HTTP1"` with `alpn: ["http/1.1"]` (or `backendProtocolVersion: "HTTP2"`, `backendAppProtocol: "h2c"`, `alpn: ["h2c"]` when the container port is explicitly named `h2c`; unknown non-empty port names fail closed without asserting a protocol version).
+
+When load-balancer route details are available, JSON output includes `exposure.routes` metadata such as forwarding rule, URL map, target proxy, hostnames, paths, rewrites, backend service, selected backend Service port, targetPort, appProtocol, and the target Cloud Run service's backend protocol metadata (`backendProtocol`, `backendProtocolVersion`, `backendAppProtocol`, `backendServicePortProtocol`, `alpn`). These fields do not change asset-level reachability decisions by themselves; downstream platforms such as ThreatAlert (TSW) use them to evaluate finding-level protocol disjointness.
 
 ```mermaid
 flowchart TD
@@ -95,7 +97,9 @@ Notes:
 - JSON output includes informational `exposure.routes` metadata when available. Ingress metadata can include hostnames and paths. Gateway API metadata can include hostnames, path matches, header matches, URL rewrite filters, request redirects, backend Service references, selected backend Service port details, and provider-derived protocol hints.
 - AWS ALB Ingress protocol hints are derived from `alb.ingress.kubernetes.io/backend-protocol` and `alb.ingress.kubernetes.io/backend-protocol-version`; Service annotations take precedence over Ingress annotations when both are present.
 - AWS Gateway protocol hints are derived from `gateway.k8s.aws` `TargetGroupConfiguration.spec.protocol` and `spec.protocolVersion` for the selected backend Service.
-- GKE Ingress backend protocol hints are derived from `cloud.google.com/app-protocols` on the selected backend Service when the referenced Service port can be resolved.
+- GKE native Ingress backend protocol hints are derived from `cloud.google.com/app-protocols` or `service.alpha.kubernetes.io/app-protocols` on the selected backend Service when the referenced Service port can be resolved (`HTTP`/`HTTP1` with `alpn: ["http/1.1"]` by default when no explicit `HTTP2`/`HTTPS` override is declared, failing closed on unsupported protocol values).
+- GKE external Gateway (`HTTPRoute`) backend protocol hints resolve from `ServicePort.appProtocol` and `BackendTLSPolicy` (`HTTP`/`HTTP1` with `alpn: ["http/1.1"]` by default for standard HTTP backends; `h2c`/`HTTP2`/`gRPC` protocols report `HTTP2`/`GRPC` instead of `HTTP1`, and unknown `appProtocol` values fail closed).
+- `ingress-nginx` Ingress backend protocol hints are derived from `nginx.ingress.kubernetes.io/backend-protocol`, `nginx.ingress.kubernetes.io/proxy-http-version` (defaulting to `HTTP`/`HTTP1` with `alpn: ["http/1.1"]` for standard HTTP/HTTPS proxy routes), and `nginx.ingress.kubernetes.io/ssl-passthrough` (which sets `tlsPassthrough: true` and `vdr:exposedTlsPassthrough` so downstream evaluators never treat passthrough TLS as terminated HTTP). Canary Ingresses and unrecognized classes or protocols fail closed without asserting a backend protocol.
 
 ### Operator-declared classes
 

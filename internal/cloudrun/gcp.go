@@ -682,7 +682,17 @@ func containersFromV1(spec *runv1.RevisionSpec) []Container {
 	}
 	result := make([]Container, 0, len(spec.Containers))
 	for _, container := range spec.Containers {
-		result = append(result, Container{Name: container.Name, Image: container.Image})
+		var ports []ContainerPort
+		for _, port := range container.Ports {
+			if port == nil {
+				continue
+			}
+			ports = append(ports, ContainerPort{
+				Name:          port.Name,
+				ContainerPort: int32(port.ContainerPort),
+			})
+		}
+		result = append(result, Container{Name: container.Name, Image: container.Image, Ports: ports})
 	}
 	return result
 }
@@ -702,7 +712,17 @@ func jobFromPB(project, region string, job *runpb.Job) Job {
 func containersFromPB(containers []*runpb.Container) []Container {
 	result := make([]Container, 0, len(containers))
 	for _, container := range containers {
-		result = append(result, Container{Name: container.GetName(), Image: container.GetImage()})
+		var ports []ContainerPort
+		for _, port := range container.GetPorts() {
+			if port == nil {
+				continue
+			}
+			ports = append(ports, ContainerPort{
+				Name:          port.GetName(),
+				ContainerPort: port.GetContainerPort(),
+			})
+		}
+		result = append(result, Container{Name: container.GetName(), Image: container.GetImage(), Ports: ports})
 	}
 	return result
 }
