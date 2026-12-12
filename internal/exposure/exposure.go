@@ -1554,6 +1554,16 @@ func nginxIngressProtocol(ingress networkingv1.Ingress, service corev1.Service, 
 			return routeProtocolInfo{}
 		}
 	}
+	// Raw nginx snippets can override proxy_pass, grpc_pass, or proxy_http_version outside structured annotations; fail closed.
+	for _, snippetKey := range []string{
+		"nginx.ingress.kubernetes.io/configuration-snippet",
+		"nginx.ingress.kubernetes.io/server-snippet",
+		"nginx.ingress.kubernetes.io/stream-snippet",
+	} {
+		if strings.TrimSpace(ingress.Annotations[snippetKey]) != "" {
+			return routeProtocolInfo{}
+		}
+	}
 	http10 := false
 	if raw := strings.TrimSpace(ingress.Annotations["nginx.ingress.kubernetes.io/proxy-http-version"]); raw != "" {
 		switch raw {

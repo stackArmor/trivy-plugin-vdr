@@ -470,6 +470,40 @@ func TestAnalyzeNginxIngressProtocolAndSSLPassthrough(t *testing.T) {
 			annotations: map[string]string{"nginx.ingress.kubernetes.io/canary": "true"},
 		},
 		{
+			name:      "configuration-snippet fails closed instead of asserting HTTP/1.1",
+			className: "nginx",
+			annotations: map[string]string{
+				"nginx.ingress.kubernetes.io/backend-protocol":      "HTTPS",
+				"nginx.ingress.kubernetes.io/configuration-snippet": "grpc_pass grpcs://backend;",
+			},
+		},
+		{
+			name:      "server-snippet fails closed instead of asserting HTTP/1.1",
+			className: "nginx",
+			annotations: map[string]string{
+				"nginx.ingress.kubernetes.io/server-snippet": "http2 on;",
+			},
+		},
+		{
+			name:      "stream-snippet fails closed instead of asserting HTTP/1.1",
+			className: "nginx",
+			annotations: map[string]string{
+				"nginx.ingress.kubernetes.io/stream-snippet": "proxy_pass backend;",
+			},
+		},
+		{
+			name:      "whitespace-only configuration-snippet preserves HTTP/1.1 resolution",
+			className: "nginx",
+			annotations: map[string]string{
+				"nginx.ingress.kubernetes.io/backend-protocol":      "HTTPS",
+				"nginx.ingress.kubernetes.io/configuration-snippet": "   \n\t  ",
+			},
+			wantProto:   "HTTPS",
+			wantVersion: "HTTP1",
+			wantTLS:     true,
+			wantALPN:    "http/1.1",
+		},
+		{
 			name:        "proxy-http-version 1.0 preserves HTTP1 without asserting http/1.1 ALPN",
 			className:   "nginx",
 			annotations: map[string]string{"nginx.ingress.kubernetes.io/backend-protocol": "HTTPS", "nginx.ingress.kubernetes.io/proxy-http-version": "1.0"},
