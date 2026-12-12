@@ -53,7 +53,80 @@ func TestAnalyzeExposureMarksAllIngressInvokerServicePublic(t *testing.T) {
 	if !ex.InternetAccessible {
 		t.Fatalf("service exposure = %#v, want public", ex)
 	}
+	if len(ex.Routes) != 1 {
+		t.Fatalf("Routes = %#v, want one CloudRun route", ex.Routes)
+	}
+	route := ex.Routes[0]
+	if route.Kind != "CloudRun" || route.BackendProtocol != "HTTP" || route.BackendProtocolVersion != "HTTP1" || route.BackendServicePortProtocol != "TCP" {
+		t.Fatalf("route = %#v, want HTTP/HTTP1/TCP CloudRun route", route)
+	}
+	if len(route.ALPN) != 1 || route.ALPN[0] != "http/1.1" {
+		t.Fatalf("route.ALPN = %#v, want [http/1.1]", route.ALPN)
+	}
 	requireEvidence(t, ex, "allUsers has roles/run.invoker")
+}
+
+func TestAnalyzeExposureCloudRunRouteProtocols(t *testing.T) {
+	tests := []struct {
+		name        string
+		ports       []ContainerPort
+		wantVersion string
+		wantApp     string
+		wantALPN    []string
+	}{
+		{
+			name:        "explicit http1 port",
+			ports:       []ContainerPort{{Name: "http1", ContainerPort: 8080}},
+			wantVersion: "HTTP1",
+			wantALPN:    []string{"http/1.1"},
+		},
+		{
+			name:        "h2c port emits HTTP2 without http/1.1 ALPN",
+			ports:       []ContainerPort{{Name: "h2c", ContainerPort: 8080}},
+			wantVersion: "HTTP2",
+			wantApp:     "h2c",
+		},
+		{
+			name:  "unrecognized port name fails closed on HTTP version",
+			ports: []ContainerPort{{Name: "custom-proto", ContainerPort: 9000}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			service := Service{
+				Project:            "p",
+				Region:             "us-east4",
+				Name:               "api",
+				Ingress:            "all",
+				URI:                "https://api-1234.us-east4.run.app",
+				InvokerIAMDisabled: true,
+				Containers:         []Container{{Name: "app", Image: "example.com/api:1", Ports: tc.ports}},
+			}
+			inventory := inventoryForExposure(t, []Service{service}, nil)
+			got, _, err := AnalyzeExposure(context.Background(), inventory, []Service{service}, nil, &fakeExposureClient{})
+			if err != nil {
+				t.Fatalf("AnalyzeExposure returned error: %v", err)
+			}
+			ex := got[cloudRunRef("Service", "p", "us-east4", "api", "app")]
+			if len(ex.Routes) != 1 {
+				t.Fatalf("Routes = %#v, want 1", ex.Routes)
+			}
+			r := ex.Routes[0]
+			if r.Kind != "CloudRun" || r.BackendProtocol != "HTTP" || r.BackendServicePortProtocol != "TCP" {
+				t.Fatalf("route = %#v, want CloudRun HTTP/TCP", r)
+			}
+			if len(r.Hostnames) != 1 || r.Hostnames[0] != "api-1234.us-east4.run.app" {
+				t.Fatalf("Hostnames = %#v, want parsed service URI host", r.Hostnames)
+			}
+			if r.BackendProtocolVersion != tc.wantVersion || r.BackendAppProtocol != tc.wantApp {
+				t.Fatalf("version/app = %q/%q, want %q/%q", r.BackendProtocolVersion, r.BackendAppProtocol, tc.wantVersion, tc.wantApp)
+			}
+			if len(r.ALPN) != len(tc.wantALPN) || (len(tc.wantALPN) == 1 && r.ALPN[0] != tc.wantALPN[0]) {
+				t.Fatalf("ALPN = %#v, want %#v", r.ALPN, tc.wantALPN)
+			}
+		})
+	}
 }
 
 func TestAnalyzeExposureMarksAllIngressInvokerIAMDisabledServicePublic(t *testing.T) {
@@ -173,6 +246,9 @@ func TestAnalyzeExposureIncludesLoadBalancerRouteMetadata(t *testing.T) {
 	}
 	if metadata.URLMap != "api-map" || metadata.TargetProxy != "https-proxy" || metadata.BackendService != "api-backend" {
 		t.Fatalf("route metadata = %#v, want LB object names", metadata)
+	}
+	if metadata.BackendProtocol != "HTTP" || metadata.BackendProtocolVersion != "HTTP1" || metadata.BackendServicePortProtocol != "TCP" {
+		t.Fatalf("route metadata = %#v, want Cloud Run HTTP/HTTP1/TCP backend protocol", metadata)
 	}
 }
 

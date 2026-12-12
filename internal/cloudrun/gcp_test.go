@@ -221,6 +221,42 @@ func TestURLMapRouteMetadataIncludesHostsPathsAndRewrites(t *testing.T) {
 	}
 }
 
+func TestServicePortExtractionFromV1AndPB(t *testing.T) {
+	v1Svc := serviceFromV1("proj", "us-east4", &runv1.Service{
+		Metadata: &runv1.ObjectMeta{Name: "api"},
+		Spec: &runv1.ServiceSpec{
+			Template: &runv1.RevisionTemplate{
+				Spec: &runv1.RevisionSpec{
+					Containers: []*runv1.Container{{
+						Name:  "app",
+						Image: "example.com/api:1",
+						Ports: []*runv1.ContainerPort{{Name: "h2c", ContainerPort: 8080}},
+					}},
+				},
+			},
+		},
+	})
+	if len(v1Svc.Containers) != 1 || len(v1Svc.Containers[0].Ports) != 1 ||
+		v1Svc.Containers[0].Ports[0].Name != "h2c" || v1Svc.Containers[0].Ports[0].ContainerPort != 8080 {
+		t.Fatalf("v1Svc.Containers = %#v, want h2c:8080", v1Svc.Containers)
+	}
+
+	pbSvc := serviceFromPB("proj", "us-east4", &runpb.Service{
+		Name: "projects/proj/locations/us-east4/services/api",
+		Template: &runpb.RevisionTemplate{
+			Containers: []*runpb.Container{{
+				Name:  "app",
+				Image: "example.com/api:1",
+				Ports: []*runpb.ContainerPort{{Name: "http1", ContainerPort: 8081}},
+			}},
+		},
+	})
+	if len(pbSvc.Containers) != 1 || len(pbSvc.Containers[0].Ports) != 1 ||
+		pbSvc.Containers[0].Ports[0].Name != "http1" || pbSvc.Containers[0].Ports[0].ContainerPort != 8081 {
+		t.Fatalf("pbSvc.Containers = %#v, want http1:8081", pbSvc.Containers)
+	}
+}
+
 func ptrString(value string) *string {
 	return &value
 }

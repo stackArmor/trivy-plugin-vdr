@@ -19,9 +19,15 @@ type Options struct {
 	IncludeFunctions bool
 }
 
+type ContainerPort struct {
+	Name          string
+	ContainerPort int32
+}
+
 type Container struct {
 	Name  string
 	Image string
+	Ports []ContainerPort
 }
 
 type Service struct {

@@ -3,6 +3,7 @@ package cloudrun
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/stackArmor/trivy-plugin-vdr/internal/model"
@@ -80,6 +81,7 @@ func analyzeServiceExposure(ctx context.Context, service Service, routes []LoadB
 	case "all":
 		if service.InvokerIAMDisabled {
 			exposure.InternetAccessible = true
+			exposure.Routes = []model.RouteMetadata{cloudRunServiceRouteMetadata(service)}
 			exposure.Evidence = append(exposure.Evidence, fmt.Sprintf("Cloud Run Service %s/%s Invoker IAM check is disabled", service.Region, service.Name))
 			return exposure, nil
 		}
@@ -89,6 +91,7 @@ func analyzeServiceExposure(ctx context.Context, service Service, routes []LoadB
 		}
 		if hasAllUsersInvoker(policy) {
 			exposure.InternetAccessible = true
+			exposure.Routes = []model.RouteMetadata{cloudRunServiceRouteMetadata(service)}
 			exposure.Evidence = append(exposure.Evidence, fmt.Sprintf("Cloud Run Service %s/%s allUsers has roles/run.invoker", service.Region, service.Name))
 			return exposure, nil
 		}
@@ -117,7 +120,7 @@ func applyLoadBalancerExposure(service Service, routes []LoadBalancerRoute, expo
 		candidate := exposure
 		candidate.RouteKind = "LoadBalancer"
 		candidate.RouteName = route.Name
-		candidate.Routes = []model.RouteMetadata{loadBalancerRouteMetadata(route)}
+		candidate.Routes = []model.RouteMetadata{loadBalancerRouteMetadata(route, service)}
 		candidate.Evidence = append(candidate.Evidence,
 			fmt.Sprintf("external load balancer %s routes to serverless NEG %s", route.Name, route.ServerlessNEG),
 		)
@@ -152,22 +155,86 @@ func applyLoadBalancerExposure(service Service, routes []LoadBalancerRoute, expo
 	return exposure
 }
 
-func loadBalancerRouteMetadata(route LoadBalancerRoute) model.RouteMetadata {
+func cloudRunBackendProtocol(service Service) (port int32, portName, protocol, version, appProtocol string, alpn []string) {
+	protocol = "HTTP"
+	sawH2C := false
+	sawUnknown := false
+	for _, container := range service.Containers {
+		for _, p := range container.Ports {
+			if port == 0 && p.ContainerPort > 0 {
+				port = p.ContainerPort
+			}
+			trimmed := strings.TrimSpace(p.Name)
+			if portName == "" && trimmed != "" {
+				portName = trimmed
+			}
+			switch strings.ToLower(trimmed) {
+			case "", "http1":
+			case "h2c":
+				sawH2C = true
+			default:
+				sawUnknown = true
+			}
+		}
+	}
+	if sawUnknown {
+		return port, portName, protocol, "", "", nil
+	}
+	if sawH2C {
+		return port, portName, protocol, "HTTP2", "h2c", nil
+	}
+	return port, portName, protocol, "HTTP1", "", []string{"http/1.1"}
+}
+
+func cloudRunServiceHostnames(uri string) []string {
+	parsed, err := url.Parse(strings.TrimSpace(uri))
+	if err != nil || parsed.Host == "" {
+		return nil
+	}
+	return []string{parsed.Host}
+}
+
+func cloudRunServiceRouteMetadata(service Service) model.RouteMetadata {
+	port, portName, protocol, version, appProtocol, alpn := cloudRunBackendProtocol(service)
+	return model.RouteMetadata{
+		Kind:                       "CloudRun",
+		Name:                       service.Name,
+		Hostnames:                  cloudRunServiceHostnames(service.URI),
+		BackendService:             service.Name,
+		BackendServicePort:         port,
+		BackendServicePortName:     portName,
+		BackendServicePortProtocol: "TCP",
+		BackendProtocol:            protocol,
+		BackendProtocolVersion:     version,
+		BackendAppProtocol:         appProtocol,
+		ALPN:                       alpn,
+	}
+}
+
+func loadBalancerRouteMetadata(route LoadBalancerRoute, service Service) model.RouteMetadata {
 	backendService := route.BackendReference
 	if backendService == "" {
 		backendService = route.BackendService
 	}
+	port, portName, protocol, version, appProtocol, alpn := cloudRunBackendProtocol(service)
 	return model.RouteMetadata{
-		Kind:           "LoadBalancer",
-		Name:           route.Name,
-		Hostnames:      append([]string(nil), route.Hostnames...),
-		Paths:          append([]model.RoutePath(nil), route.Paths...),
-		Headers:        append([]model.RouteHeader(nil), route.Headers...),
-		Rewrites:       append([]model.RouteRewrite(nil), route.PathRedirects...),
-		BackendService: backendService,
-		URLMap:         route.URLMap,
-		TargetProxy:    route.TargetProxy,
-		LoadBalancerIP: route.IPAddress,
+		Kind:                       "LoadBalancer",
+		Name:                       route.Name,
+		Hostnames:                  append([]string(nil), route.Hostnames...),
+		Paths:                      append([]model.RoutePath(nil), route.Paths...),
+		Headers:                    append([]model.RouteHeader(nil), route.Headers...),
+		Rewrites:                   append([]model.RouteRewrite(nil), route.PathRedirects...),
+		BackendService:             backendService,
+		BackendServicePort:         port,
+		BackendServicePortName:     portName,
+		BackendServicePortProtocol: "TCP",
+		BackendProtocol:            protocol,
+		BackendProtocolVersion:     version,
+		BackendAppProtocol:         appProtocol,
+		ALPN:                       alpn,
+		URLMap:                     route.URLMap,
+		TargetProxy:                route.TargetProxy,
+		LoadBalancerIP:             route.IPAddress,
 	}
 }
 
