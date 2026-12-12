@@ -604,6 +604,7 @@ type RouteMetadata struct {
 	BackendProtocol            string         `json:"backendProtocol,omitempty"`
 	BackendProtocolVersion     string         `json:"backendProtocolVersion,omitempty"`
 	BackendTLS                 bool           `json:"backendTls,omitempty"`
+	TLSPassthrough             bool           `json:"tlsPassthrough,omitempty"`
 	ALPN                       []string       `json:"alpn,omitempty"`
 	ALPNPolicy                 string         `json:"alpnPolicy,omitempty"`
 }
