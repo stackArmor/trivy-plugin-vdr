@@ -334,10 +334,14 @@ func buildAssetComponent(id string, ref model.ResourceRef, cloud *model.Resource
 		if exposure.AssessmentStatus != "unassessed" {
 			add("vdr:assetInternetReachable", strconv.FormatBool(exposure.InternetAccessible))
 		}
-		if route, ok := backendRoute(exposure); ok {
-			add("vdr:exposedBackendProtocol", route.BackendProtocol)
-			add("vdr:exposedBackendProtocolVersion", route.BackendProtocolVersion)
-			add("vdr:exposedBackendAlpn", strings.Join(route.ALPN, ","))
+		summary := summarizeBackendRoutes(exposure)
+		if summary.hasEvidence {
+			add("vdr:exposedBackendProtocol", summary.backendProtocol)
+			add("vdr:exposedBackendProtocolVersion", summary.backendProtocolVersion)
+			add("vdr:exposedBackendAlpn", summary.alpn)
+			if summary.tlsPassthrough {
+				add("vdr:exposedTlsPassthrough", "true")
+			}
 		}
 		add("vdr:routeEvidence", routeEvidence(exposure))
 	}
@@ -359,18 +363,58 @@ func appendCloudAccountProperties(props []cdxProperty, account model.CloudAccoun
 	return props
 }
 
-// backendRoute returns the first route that records a backend protocol, so the
-// exposed-surface properties describe the concrete backend the internet reaches.
-func backendRoute(exposure *model.Exposure) (model.RouteMetadata, bool) {
-	if exposure == nil {
-		return model.RouteMetadata{}, false
+type backendRouteSummary struct {
+	backendProtocol        string
+	backendProtocolVersion string
+	alpn                   string
+	tlsPassthrough         bool
+	hasEvidence            bool
+}
+
+// summarizeBackendRoutes aggregates backend protocol evidence across all routes.
+// If any route uses TLS passthrough, restrictive scalar L7 claims are withheld
+// and vdr:exposedTlsPassthrough=true is emitted. Otherwise scalar properties
+// are emitted only when every route provides evidence and agrees on the value.
+func summarizeBackendRoutes(exposure *model.Exposure) backendRouteSummary {
+	if exposure == nil || len(exposure.Routes) == 0 {
+		return backendRouteSummary{}
 	}
+	var out backendRouteSummary
 	for _, route := range exposure.Routes {
-		if route.BackendProtocol != "" || route.BackendProtocolVersion != "" || len(route.ALPN) > 0 {
-			return route, true
+		if route.TLSPassthrough {
+			out.tlsPassthrough = true
+			out.hasEvidence = true
 		}
 	}
-	return model.RouteMetadata{}, false
+	if out.tlsPassthrough {
+		return out
+	}
+	first := exposure.Routes[0]
+	if first.BackendProtocol == "" && first.BackendProtocolVersion == "" && len(first.ALPN) == 0 {
+		return out
+	}
+	proto := first.BackendProtocol
+	version := first.BackendProtocolVersion
+	alpn := strings.Join(first.ALPN, ",")
+	for _, route := range exposure.Routes[1:] {
+		if route.BackendProtocol == "" && route.BackendProtocolVersion == "" && len(route.ALPN) == 0 {
+			return out
+		}
+		if !strings.EqualFold(route.BackendProtocol, proto) {
+			proto = ""
+		}
+		if !strings.EqualFold(route.BackendProtocolVersion, version) {
+			version = ""
+		}
+		if strings.Join(route.ALPN, ",") != alpn {
+			alpn = ""
+		}
+	}
+	out.backendProtocol = proto
+	out.backendProtocolVersion = version
+	out.alpn = alpn
+	out.hasEvidence = proto != "" || version != "" || alpn != ""
+	return out
 }
 
 func routeEvidence(exposure *model.Exposure) string {

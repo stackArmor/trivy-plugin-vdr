@@ -130,6 +130,7 @@ type routeProtocolInfo struct {
 	BackendProtocol        string
 	BackendProtocolVersion string
 	BackendTLS             bool
+	TLSPassthrough         bool
 	ALPN                   []string
 	ALPNPolicy             string
 }
@@ -174,11 +175,12 @@ func AnalyzeWithOptions(inventory *model.Inventory, objects Objects, opts Analyz
 	gateways := indexGateways(objects.Unstructured, gatewayClassOverrides, negativeGatewayClassOverrides)
 	awsGatewayLBs := indexAWSGatewayLoadBalancers(objects.Unstructured)
 	awsTargetGroups := indexAWSTargetGroupConfigurations(objects.Unstructured)
+	backendTLSPolicies := indexBackendTLSPolicies(objects.Unstructured)
 	referenceGrants := indexReferenceGrants(objects.Unstructured)
 
 	analysis := routeAnalysis{}
 	analysis.merge(analyzeIngresses(objects.Ingresses, serviceIndex, ingressClasses, ingressClassParams, ingressClassOverrides, negativeIngressClassOverrides, backendConfigs, opts.Declared))
-	analysis.merge(analyzeGatewayRoutes(objects.Unstructured, serviceIndex, gateways, awsGatewayLBs, awsTargetGroups, gcpBackendPolicies, referenceGrants))
+	analysis.merge(analyzeGatewayRoutes(objects.Unstructured, serviceIndex, gateways, awsGatewayLBs, awsTargetGroups, gcpBackendPolicies, backendTLSPolicies, referenceGrants))
 	analysis.merge(analyzeServiceExposure(objects.Services, opts.Declared, negativeServiceOverrides))
 
 	result := map[model.ResourceRef]model.Exposure{}
@@ -329,7 +331,17 @@ func mergeInternalCandidate(index map[model.ResourceRef]model.Exposure, ref mode
 }
 
 func routeMetadataDedupKey(r model.RouteMetadata) string {
-	return fmt.Sprintf("%s/%s/%s->%s/%s:%d", r.Kind, r.Namespace, r.Name, r.BackendNamespace, r.BackendService, r.BackendServicePort)
+	var paths []string
+	for _, p := range r.Paths {
+		paths = append(paths, p.Type+":"+p.Value)
+	}
+	return fmt.Sprintf(
+		"%s/%s/%s->%s/%s:%d|%s|%s|%s|%t|%t|%s|%s|%s",
+		r.Kind, r.Namespace, r.Name, r.BackendNamespace, r.BackendService, r.BackendServicePort,
+		r.BackendServicePortName, r.BackendProtocol, r.BackendProtocolVersion,
+		r.BackendTLS, r.TLSPassthrough, strings.Join(r.ALPN, ","),
+		strings.Join(r.Hostnames, ","), strings.Join(paths, ","),
+	)
 }
 
 func indexServices(services []corev1.Service) map[serviceKey]corev1.Service {
@@ -430,7 +442,7 @@ func analyzeIngresses(
 					Provider:           provider,
 					RouteKind:          "Ingress",
 					RouteName:          ingress.Name,
-					Routes:             []model.RouteMetadata{ingressRouteMetadata(ingress, services[key], serviceRef, provider)},
+					Routes:             []model.RouteMetadata{ingressRouteMetadata(ingress, services[key], serviceRef, provider, classes)},
 					Evidence:           append([]string(nil), evidence...),
 				}
 				if provider == "gke" {
@@ -459,7 +471,7 @@ func analyzeIngresses(
 						Provider:           provider,
 						RouteKind:          "Ingress",
 						RouteName:          ingress.Name,
-						Routes:             []model.RouteMetadata{ingressRouteMetadata(ingress, services[key], serviceRef, provider)},
+						Routes:             []model.RouteMetadata{ingressRouteMetadata(ingress, services[key], serviceRef, provider, classes)},
 						Evidence:           append([]string(nil), evidence...),
 					},
 				})
@@ -531,11 +543,22 @@ func classifyIngress(ingress networkingv1.Ingress, classes map[string]networking
 	return obsProvider, obsReach, "observed", []string{obsEvidence}
 }
 
+func isGKEIngressController(controller string) bool {
+	c := strings.TrimSpace(controller)
+	return c == "" || c == "k8s.io/ingress-gce" || strings.HasPrefix(c, "networking.gke.io/")
+}
+
 func classifyBuiltinIngress(ingress networkingv1.Ingress, className string, classes map[string]networkingv1.IngressClass, classParams map[string]string) (string, routeReachability, string) {
 	switch className {
 	case "gce":
+		if class, ok := classes[className]; ok && !isGKEIngressController(class.Spec.Controller) {
+			return "", routeUnknown, ""
+		}
 		return "gke", routePublic, fmt.Sprintf("GKE Ingress %s/%s uses public class gce", ingress.Namespace, ingress.Name)
 	case "gce-internal":
+		if class, ok := classes[className]; ok && !isGKEIngressController(class.Spec.Controller) {
+			return "", routeUnknown, ""
+		}
 		return "gke", routeInternal, fmt.Sprintf("GKE Ingress %s/%s uses internal class gce-internal", ingress.Namespace, ingress.Name)
 	case "alb":
 		scheme := strings.TrimSpace(ingress.Annotations["alb.ingress.kubernetes.io/scheme"])
@@ -761,6 +784,35 @@ func gcpBackendPolicyCloudArmorPolicy(object unstructured.Unstructured) string {
 	return ""
 }
 
+func indexBackendTLSPolicies(objects []unstructured.Unstructured) map[serviceKey]map[string]struct{} {
+	index := map[serviceKey]map[string]struct{}{}
+	for _, object := range objects {
+		if !hasGroupKind(object, "gateway.networking.k8s.io", "BackendTLSPolicy") {
+			continue
+		}
+		targetRefs, _, _ := unstructured.NestedSlice(object.Object, "spec", "targetRefs")
+		for _, item := range targetRefs {
+			ref, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			group, _ := ref["group"].(string)
+			kind, _ := ref["kind"].(string)
+			name, _ := ref["name"].(string)
+			if (group != "" && group != "core") || kind != "Service" || name == "" {
+				continue
+			}
+			section, _ := ref["sectionName"].(string)
+			key := serviceKey{namespace: object.GetNamespace(), name: name}
+			if index[key] == nil {
+				index[key] = map[string]struct{}{}
+			}
+			index[key][strings.TrimSpace(section)] = struct{}{}
+		}
+	}
+	return index
+}
+
 func analyzeGatewayRoutes(
 	objects []unstructured.Unstructured,
 	services map[serviceKey]corev1.Service,
@@ -768,6 +820,7 @@ func analyzeGatewayRoutes(
 	awsGatewayLBs map[serviceKey]awsGatewayLBInfo,
 	awsTargetGroups map[serviceKey]routeProtocolInfo,
 	gcpBackendPolicies map[serviceKey]protectionInfo,
+	backendTLSPolicies map[serviceKey]map[string]struct{},
 	referenceGrants map[string][]referenceGrantInfo,
 ) routeAnalysis {
 	out := routeAnalysis{}
@@ -859,12 +912,16 @@ func analyzeGatewayRoutes(
 				routeMetadata := backend.metadata
 				routeMetadata.BackendNamespace = serviceNamespace
 				routeMetadata.BackendService = backend.ref.name
-				if service, ok := services[key]; ok {
+				service, hasService := services[key]
+				if hasService {
 					applyServicePortMetadata(&routeMetadata, service, "", backend.portNumber)
 				}
 				applyRouteProtocol(&routeMetadata, gatewayRouteProtocol(routeKind))
 				if provider == "aws" {
 					applyRouteProtocol(&routeMetadata, awsTargetGroups[key])
+				}
+				if provider == "gke" && hasService {
+					applyRouteProtocol(&routeMetadata, gkeGatewayProtocol(routeKind, service, backend.portNumber, backendTLSPolicies))
 				}
 				if reachability == routeInternal {
 					out.internalCandidates = append(out.internalCandidates, serviceExposure{
@@ -1293,6 +1350,9 @@ func routeBackendRoutes(route unstructured.Unstructured) []routeBackendInfo {
 			if name == "" {
 				continue
 			}
+			if _, hasWeight := backend["weight"]; hasWeight && int32Field(backend, "weight") == 0 {
+				continue
+			}
 			namespace, _ := backend["namespace"].(string)
 			ref := objectRef{namespace: namespace, name: name, group: group, kind: kind}
 			portNumber := int32Field(backend, "port")
@@ -1312,12 +1372,44 @@ func routeBackendRoutes(route unstructured.Unstructured) []routeBackendInfo {
 		if result[i].ref.namespace != result[j].ref.namespace {
 			return result[i].ref.namespace < result[j].ref.namespace
 		}
-		return result[i].ref.name < result[j].ref.name
+		if result[i].ref.name != result[j].ref.name {
+			return result[i].ref.name < result[j].ref.name
+		}
+		return result[i].portNumber < result[j].portNumber
 	})
 	return result
 }
 
-func ingressRouteMetadata(ingress networkingv1.Ingress, service corev1.Service, ref ingressServiceRef, provider string) model.RouteMetadata {
+func ingressBackendMatchesRef(svc *networkingv1.IngressServiceBackend, ref ingressServiceRef) bool {
+	if svc == nil || svc.Name != ref.name {
+		return false
+	}
+	return svc.Port.Name == ref.portName && svc.Port.Number == ref.portNumber
+}
+
+func ingressRefHasRootPath(ingress networkingv1.Ingress, ref ingressServiceRef) bool {
+	hasAnyPath := false
+	for _, rule := range ingress.Spec.Rules {
+		if rule.HTTP == nil {
+			continue
+		}
+		for _, path := range rule.HTTP.Paths {
+			if !ingressBackendMatchesRef(path.Backend.Service, ref) {
+				continue
+			}
+			hasAnyPath = true
+			if path.Path == "" || path.Path == "/" {
+				return true
+			}
+		}
+	}
+	if !hasAnyPath && ingress.Spec.DefaultBackend != nil && ingressBackendMatchesRef(ingress.Spec.DefaultBackend.Service, ref) {
+		return true
+	}
+	return false
+}
+
+func ingressRouteMetadata(ingress networkingv1.Ingress, service corev1.Service, ref ingressServiceRef, provider string, classes map[string]networkingv1.IngressClass) model.RouteMetadata {
 	metadata := model.RouteMetadata{
 		Kind:             "Ingress",
 		Namespace:        ingress.Namespace,
@@ -1326,28 +1418,32 @@ func ingressRouteMetadata(ingress networkingv1.Ingress, service corev1.Service, 
 		BackendService:   ref.name,
 	}
 	applyServicePortMetadata(&metadata, service, ref.portName, ref.portNumber)
-	switch provider {
-	case "aws":
+	switch {
+	case provider == "aws":
 		applyRouteProtocol(&metadata, awsALBIngressProtocol(ingress, service))
-	case "gke":
+	case provider == "gke":
 		applyRouteProtocol(&metadata, gkeIngressProtocol(service, ref))
+	case isNginxIngress(ingress, classes):
+		applyRouteProtocol(&metadata, nginxIngressProtocol(ingress, service, ref))
 	}
 	for _, rule := range ingress.Spec.Rules {
-		if rule.Host != "" {
-			metadata.Hostnames = appendUnique(metadata.Hostnames, rule.Host)
-		}
 		if rule.HTTP == nil {
 			continue
 		}
+		matchedRule := false
 		for _, path := range rule.HTTP.Paths {
-			if path.Backend.Service == nil || path.Backend.Service.Name != ref.name {
+			if !ingressBackendMatchesRef(path.Backend.Service, ref) {
 				continue
 			}
+			matchedRule = true
 			routePath := model.RoutePath{Value: path.Path}
 			if path.PathType != nil {
 				routePath.Type = string(*path.PathType)
 			}
 			metadata.Paths = append(metadata.Paths, routePath)
+		}
+		if matchedRule && rule.Host != "" {
+			metadata.Hostnames = appendUnique(metadata.Hostnames, rule.Host)
 		}
 	}
 	return metadata
@@ -1407,33 +1503,201 @@ func awsAnnotation(serviceAnnotations, ingressAnnotations map[string]string, key
 	return strings.TrimSpace(ingressAnnotations[key])
 }
 
+func isNginxIngress(ingress networkingv1.Ingress, classes map[string]networkingv1.IngressClass) bool {
+	className := ingressClassName(ingress)
+	if class, ok := classes[className]; ok {
+		controller := strings.TrimSpace(class.Spec.Controller)
+		if controller == "k8s.io/ingress-nginx" {
+			return true
+		}
+		if controller != "" {
+			return false
+		}
+	}
+	if strings.EqualFold(className, "nginx") {
+		return true
+	}
+	// Never infer ingress-nginx from stale annotations when another explicit class name is set.
+	if className != "" {
+		return false
+	}
+	return strings.TrimSpace(ingress.Annotations["nginx.ingress.kubernetes.io/backend-protocol"]) != "" ||
+		strings.TrimSpace(ingress.Annotations["nginx.ingress.kubernetes.io/ssl-passthrough"]) != ""
+}
+
+func servicePortIsTCP(port corev1.ServicePort) bool {
+	return port.Protocol == "" || port.Protocol == corev1.ProtocolTCP
+}
+
+func nginxIngressProtocol(ingress networkingv1.Ingress, service corev1.Service, ref ingressServiceRef) routeProtocolInfo {
+	port, hasPort := servicePortForBackendRef(service, ref.portName, ref.portNumber)
+	if !hasPort || !servicePortIsTCP(port) {
+		return routeProtocolInfo{}
+	}
+	if raw, exists := ingress.Annotations["nginx.ingress.kubernetes.io/canary"]; exists && strings.TrimSpace(raw) != "" {
+		// Canary Ingresses inherit backend-protocol from their primary Ingress; fail closed.
+		isCanary, err := strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil || isCanary {
+			return routeProtocolInfo{}
+		}
+	}
+	if raw, exists := ingress.Annotations["nginx.ingress.kubernetes.io/ssl-passthrough"]; exists && strings.TrimSpace(raw) != "" {
+		passthrough, err := strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			return routeProtocolInfo{}
+		}
+		if passthrough {
+			if ingressRefHasRootPath(ingress, ref) {
+				return routeProtocolInfo{TLSPassthrough: true}
+			}
+			// Non-root locations on an ssl-passthrough Ingress have uncertain effective delivery; fail closed.
+			return routeProtocolInfo{}
+		}
+	}
+	http10 := false
+	if raw := strings.TrimSpace(ingress.Annotations["nginx.ingress.kubernetes.io/proxy-http-version"]); raw != "" {
+		switch raw {
+		case "1.1":
+		case "1.0":
+			http10 = true
+		default:
+			return routeProtocolInfo{}
+		}
+	}
+	backend := strings.TrimSpace(ingress.Annotations["nginx.ingress.kubernetes.io/backend-protocol"])
+	if backend == "" {
+		info := protocolInfo("", "HTTP", "HTTP1")
+		if http10 {
+			info.ALPN = nil
+		}
+		return info
+	}
+	switch strings.ToUpper(backend) {
+	case "HTTP":
+		info := protocolInfo("", "HTTP", "HTTP1")
+		if http10 {
+			info.ALPN = nil
+		}
+		return info
+	case "HTTPS":
+		info := protocolInfo("", "HTTPS", "HTTP1")
+		if http10 {
+			info.ALPN = nil
+		}
+		return info
+	case "GRPC":
+		return protocolInfo("", "GRPC", "GRPC")
+	case "GRPCS":
+		return protocolInfo("", "HTTPS", "GRPC")
+	default:
+		// Leave version and ALPN empty for non-HTTP/unknown protocols (e.g. FCGI, AUTO_HTTP) so consumers fail closed.
+		return routeProtocolInfo{BackendProtocol: strings.ToUpper(backend)}
+	}
+}
+
+func gkeIngressAppProtocolsAnnotation(annotations map[string]string) (string, bool) {
+	// Match upstream ingress-gce precedence: legacy key first, then cloud.google.com key.
+	if raw, ok := annotations["service.alpha.kubernetes.io/app-protocols"]; ok {
+		return raw, true
+	}
+	if raw, ok := annotations["cloud.google.com/app-protocols"]; ok {
+		return raw, true
+	}
+	return "", false
+}
+
 func gkeIngressProtocol(service corev1.Service, ref ingressServiceRef) routeProtocolInfo {
-	appProtocols := strings.TrimSpace(service.Annotations["cloud.google.com/app-protocols"])
-	if appProtocols == "" {
+	port, hasPort := servicePortForBackendRef(service, ref.portName, ref.portNumber)
+	if !hasPort || !servicePortIsTCP(port) {
 		return routeProtocolInfo{}
 	}
-	var protocols map[string]string
-	if err := json.Unmarshal([]byte(appProtocols), &protocols); err != nil {
-		return routeProtocolInfo{}
-	}
-	portName := ref.portName
-	if portName == "" {
-		for _, port := range service.Spec.Ports {
-			if port.Port == ref.portNumber {
-				portName = port.Name
-				break
+	if rawAnnotation, exists := gkeIngressAppProtocolsAnnotation(service.Annotations); exists {
+		trimmed := strings.TrimSpace(rawAnnotation)
+		if trimmed == "" {
+			return routeProtocolInfo{}
+		}
+		var protocols map[string]*string
+		if err := json.Unmarshal([]byte(trimmed), &protocols); err != nil || protocols == nil {
+			return routeProtocolInfo{}
+		}
+		// Match port.Name including "" for unnamed Service ports (e.g. {"":"HTTP2"}).
+		if rawPtr, ok := protocols[port.Name]; ok {
+			if rawPtr == nil || strings.TrimSpace(*rawPtr) == "" {
+				return routeProtocolInfo{}
+			}
+			switch strings.ToUpper(strings.TrimSpace(*rawPtr)) {
+			case "HTTP":
+				return protocolInfo("", "HTTP", "HTTP1")
+			case "HTTPS":
+				return protocolInfo("", "HTTPS", "HTTP1")
+			case "HTTP2":
+				// Native GKE Ingress HTTP/2 backend services require TLS.
+				return protocolInfo("", "HTTPS", "HTTP2")
+			default:
+				return routeProtocolInfo{}
 			}
 		}
 	}
-	if portName == "" {
+	return protocolInfo("", "HTTP", "HTTP1")
+}
+
+func gkeGatewayProtocol(routeKind string, service corev1.Service, portNumber int32, tlsPolicies map[serviceKey]map[string]struct{}) routeProtocolInfo {
+	if routeKind != "HTTPRoute" && routeKind != "GRPCRoute" {
 		return routeProtocolInfo{}
 	}
-	switch normalizeProtocol(protocols[portName]) {
-	case "HTTP":
+	if portNumber == 0 {
+		return routeProtocolInfo{}
+	}
+	port, hasPort := servicePortForBackendRef(service, "", portNumber)
+	if !hasPort || !servicePortIsTCP(port) {
+		return routeProtocolInfo{}
+	}
+	raw := ""
+	if port.AppProtocol != nil {
+		raw = strings.TrimSpace(*port.AppProtocol)
+	}
+	hasBackendTLSPolicy := false
+	if sections, ok := tlsPolicies[serviceKey{namespace: service.Namespace, name: service.Name}]; ok {
+		if _, all := sections[""]; all {
+			hasBackendTLSPolicy = true
+		} else if port.Name != "" {
+			_, hasBackendTLSPolicy = sections[port.Name]
+		}
+	}
+	if routeKind == "GRPCRoute" {
+		switch strings.ToLower(raw) {
+		case "":
+			if hasBackendTLSPolicy {
+				return protocolInfo("", "HTTPS", "GRPC")
+			}
+			// Preserve route-kind GRPC/h2 without assuming cleartext vs TLS when unconfigured.
+			return routeProtocolInfo{}
+		case "http", "kubernetes.io/h2c":
+			if hasBackendTLSPolicy {
+				return protocolInfo("", "HTTPS", "GRPC")
+			}
+			return protocolInfo("", "HTTP", "GRPC")
+		case "https", "http2":
+			return protocolInfo("", "HTTPS", "GRPC")
+		default:
+			return routeProtocolInfo{}
+		}
+	}
+	// Documented GKE Gateway appProtocol values: HTTP, HTTPS, HTTP2, kubernetes.io/h2c.
+	switch strings.ToLower(raw) {
+	case "", "http":
+		if hasBackendTLSPolicy {
+			return protocolInfo("", "HTTPS", "HTTP1")
+		}
 		return protocolInfo("", "HTTP", "HTTP1")
-	case "HTTPS":
+	case "https":
 		return protocolInfo("", "HTTPS", "HTTP1")
-	case "HTTP2":
+	case "http2":
+		return protocolInfo("", "HTTPS", "HTTP2")
+	case "kubernetes.io/h2c":
+		if hasBackendTLSPolicy {
+			return protocolInfo("", "HTTPS", "HTTP2")
+		}
 		return protocolInfo("", "HTTP", "HTTP2")
 	default:
 		return routeProtocolInfo{}
@@ -1609,6 +1873,9 @@ func applyRouteProtocol(metadata *model.RouteMetadata, info routeProtocolInfo) {
 	}
 	if info.BackendTLS {
 		metadata.BackendTLS = true
+	}
+	if info.TLSPassthrough {
+		metadata.TLSPassthrough = true
 	}
 	if len(info.ALPN) > 0 {
 		metadata.ALPN = append([]string(nil), info.ALPN...)
@@ -2182,6 +2449,24 @@ func mergeExposure(result map[model.ResourceRef]model.Exposure, ref model.Resour
 		return
 	}
 	if existing.InternetAccessible {
+		if exposure.InternetAccessible {
+			seenRoutes := map[string]struct{}{}
+			for _, r := range existing.Routes {
+				seenRoutes[routeMetadataDedupKey(r)] = struct{}{}
+			}
+			for _, r := range exposure.Routes {
+				key := routeMetadataDedupKey(r)
+				if _, dup := seenRoutes[key]; dup {
+					continue
+				}
+				seenRoutes[key] = struct{}{}
+				existing.Routes = append(existing.Routes, r)
+			}
+			for _, ev := range exposure.Evidence {
+				existing.Evidence = appendUnique(existing.Evidence, ev)
+			}
+			result[ref] = existing
+		}
 		return
 	}
 	if exposure.InternetAccessible {

@@ -185,8 +185,8 @@ func TestAnalyzeGKEIngressIncludesAppProtocolMetadata(t *testing.T) {
 		t.Fatalf("Routes = %#v, want one route metadata entry", exposure.Routes)
 	}
 	metadata := exposure.Routes[0]
-	if metadata.BackendProtocol != "HTTP" || metadata.BackendProtocolVersion != "HTTP2" {
-		t.Fatalf("protocol metadata = %#v, want HTTP backend with HTTP2 version", metadata)
+	if metadata.BackendProtocol != "HTTPS" || metadata.BackendProtocolVersion != "HTTP2" || !metadata.BackendTLS {
+		t.Fatalf("protocol metadata = %#v, want HTTPS backend with HTTP2 version and BackendTLS", metadata)
 	}
 	if len(metadata.ALPN) != 1 || metadata.ALPN[0] != "h2" {
 		t.Fatalf("ALPN = %#v, want h2", metadata.ALPN)
@@ -196,6 +196,425 @@ func TestAnalyzeGKEIngressIncludesAppProtocolMetadata(t *testing.T) {
 	}
 	if metadata.BackendServicePortProtocol != "TCP" || metadata.BackendAppProtocol != "kubernetes.io/h2c" {
 		t.Fatalf("service protocol metadata = %#v, want TCP appProtocol kubernetes.io/h2c", metadata)
+	}
+}
+
+func TestAnalyzeGKEIngressDefaultsToHTTP1AndFailsClosedOnInvalidAnnotation(t *testing.T) {
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	got := Analyze(inv, Objects{
+		Services:  []corev1.Service{serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, nil, servicePort("http", 80))},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+	})
+	metadata := got[resourceRef("default", "web", "app", "container", "")].Routes[0]
+	if metadata.BackendProtocol != "HTTP" || metadata.BackendProtocolVersion != "HTTP1" || metadata.BackendTLS {
+		t.Fatalf("default GKE Ingress protocol = %#v, want HTTP/HTTP1 without backend TLS", metadata)
+	}
+	if len(metadata.ALPN) != 1 || metadata.ALPN[0] != "http/1.1" {
+		t.Fatalf("default GKE Ingress ALPN = %#v, want [http/1.1]", metadata.ALPN)
+	}
+
+	broken := Analyze(inv, Objects{
+		Services: []corev1.Service{serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/app-protocols": `{not-json`,
+		}, servicePort("http", 80))},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+	})
+	brokenRoute := broken[resourceRef("default", "web", "app", "container", "")].Routes[0]
+	if brokenRoute.BackendProtocol != "" || brokenRoute.BackendProtocolVersion != "" || len(brokenRoute.ALPN) != 0 {
+		t.Fatalf("malformed app-protocols annotation = %#v, want empty fail-closed protocol", brokenRoute)
+	}
+
+	unmatchedPort := Analyze(inv, Objects{
+		Services:  []corev1.Service{service("default", "web-svc", map[string]string{"app": "web"})},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+	})
+	unmatchedRoute := unmatchedPort[resourceRef("default", "web", "app", "container", "")].Routes[0]
+	if unmatchedRoute.BackendProtocol != "" || unmatchedRoute.BackendProtocolVersion != "" || len(unmatchedRoute.ALPN) != 0 {
+		t.Fatalf("unmatched Service port = %#v, want empty fail-closed protocol", unmatchedRoute)
+	}
+
+	// Unnamed Service port with {"":"HTTP2"} must not fall back to HTTP/1.1.
+	unnamed := Analyze(inv, Objects{
+		Services: []corev1.Service{serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/app-protocols": `{"":"HTTP2"}`,
+		}, corev1.ServicePort{Port: 80, TargetPort: intstrFromInt(8443), Protocol: corev1.ProtocolTCP})},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+	})
+	unnamedRoute := unnamed[resourceRef("default", "web", "app", "container", "")].Routes[0]
+	if unnamedRoute.BackendProtocol != "HTTPS" || unnamedRoute.BackendProtocolVersion != "HTTP2" || !unnamedRoute.BackendTLS {
+		t.Fatalf("unnamed port HTTP2 annotation = %#v, want HTTPS/HTTP2 with BackendTLS", unnamedRoute)
+	}
+
+	// Legacy service.alpha.kubernetes.io/app-protocols takes precedence over cloud.google.com/app-protocols.
+	legacy := Analyze(inv, Objects{
+		Services: []corev1.Service{serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"service.alpha.kubernetes.io/app-protocols": `{"http":"HTTP2"}`,
+			"cloud.google.com/app-protocols":            `{"http":"HTTP"}`,
+		}, servicePort("http", 80))},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+	})
+	legacyRoute := legacy[resourceRef("default", "web", "app", "container", "")].Routes[0]
+	if legacyRoute.BackendProtocol != "HTTPS" || legacyRoute.BackendProtocolVersion != "HTTP2" || !legacyRoute.BackendTLS {
+		t.Fatalf("legacy app-protocols precedence = %#v, want HTTPS/HTTP2", legacyRoute)
+	}
+
+	// JSON null value fails closed instead of defaulting to HTTP/1.1.
+	nullMap := Analyze(inv, Objects{
+		Services: []corev1.Service{serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/app-protocols": `null`,
+		}, servicePort("http", 80))},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+	})
+	nullRoute := nullMap[resourceRef("default", "web", "app", "container", "")].Routes[0]
+	if nullRoute.BackendProtocol != "" || nullRoute.BackendProtocolVersion != "" {
+		t.Fatalf("JSON null app-protocols = %#v, want empty fail-closed protocol", nullRoute)
+	}
+
+	// Non-GKE controller owning class named gce must not be misclassified as GKE.
+	hijacked := Analyze(inv, Objects{
+		Services:  []corev1.Service{serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, nil, servicePort("http", 80))},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+		IngressClasses: []networkingv1.IngressClass{{
+			ObjectMeta: metav1.ObjectMeta{Name: "gce"},
+			Spec:       networkingv1.IngressClassSpec{Controller: "traefik.io/ingress-controller"},
+		}},
+	})
+	if len(hijacked) != 0 {
+		t.Fatalf("non-GKE controller on class gce produced exposure %#v, want unresolved/empty", hijacked)
+	}
+}
+
+func TestAnalyzeGKEGatewayProtocolResolution(t *testing.T) {
+	cases := []struct {
+		name        string
+		routeKind   string
+		appProtocol string
+		wantProto   string
+		wantVersion string
+		wantTLS     bool
+		wantALPN    string
+	}{
+		{
+			name:        "HTTPRoute defaults to HTTP/1.1 when appProtocol omitted",
+			routeKind:   "HTTPRoute",
+			wantProto:   "HTTP",
+			wantVersion: "HTTP1",
+			wantALPN:    "http/1.1",
+		},
+		{
+			name:        "HTTPRoute HTTPS appProtocol enables backend TLS HTTP/1.1",
+			routeKind:   "HTTPRoute",
+			appProtocol: "HTTPS",
+			wantProto:   "HTTPS",
+			wantVersion: "HTTP1",
+			wantTLS:     true,
+			wantALPN:    "http/1.1",
+		},
+		{
+			name:        "HTTPRoute HTTP2 appProtocol marks TLS HTTP/2",
+			routeKind:   "HTTPRoute",
+			appProtocol: "HTTP2",
+			wantProto:   "HTTPS",
+			wantVersion: "HTTP2",
+			wantTLS:     true,
+			wantALPN:    "h2",
+		},
+		{
+			name:        "HTTPRoute kubernetes.io/h2c marks cleartext HTTP/2",
+			routeKind:   "HTTPRoute",
+			appProtocol: "kubernetes.io/h2c",
+			wantProto:   "HTTP",
+			wantVersion: "HTTP2",
+			wantALPN:    "h2",
+		},
+		{
+			name:        "HTTPRoute unknown appProtocol fails closed",
+			routeKind:   "HTTPRoute",
+			appProtocol: "custom-proto",
+		},
+		{
+			name:        "GRPCRoute keeps GRPC without asserting transport when appProtocol omitted",
+			routeKind:   "GRPCRoute",
+			wantProto:   "",
+			wantVersion: "GRPC",
+			wantALPN:    "h2",
+		},
+		{
+			name:        "GRPCRoute kubernetes.io/h2c marks cleartext HTTP GRPC",
+			routeKind:   "GRPCRoute",
+			appProtocol: "kubernetes.io/h2c",
+			wantProto:   "HTTP",
+			wantVersion: "GRPC",
+			wantALPN:    "h2",
+		},
+		{
+			name:        "GRPCRoute HTTPS appProtocol enables backend TLS GRPC",
+			routeKind:   "GRPCRoute",
+			appProtocol: "HTTPS",
+			wantProto:   "HTTPS",
+			wantVersion: "GRPC",
+			wantTLS:     true,
+			wantALPN:    "h2",
+		},
+	}
+
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			port := corev1.ServicePort{Name: "web", Port: 80, TargetPort: intstrFromInt(8080), Protocol: corev1.ProtocolTCP}
+			if tc.appProtocol != "" {
+				ap := tc.appProtocol
+				port.AppProtocol = &ap
+			}
+			got := Analyze(inv, Objects{
+				Services: []corev1.Service{serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, nil, port)},
+				Unstructured: []unstructured.Unstructured{
+					gateway("default", "public-gw", "gke-l7-regional-external-managed"),
+					route(tc.routeKind, "default", "public-route", "public-gw", "web-svc"),
+				},
+			})
+			metadata := got[resourceRef("default", "web", "app", "container", "")].Routes[0]
+			if metadata.BackendProtocol != tc.wantProto || metadata.BackendProtocolVersion != tc.wantVersion || metadata.BackendTLS != tc.wantTLS {
+				t.Fatalf("metadata = %#v, want proto=%q version=%q tls=%v", metadata, tc.wantProto, tc.wantVersion, tc.wantTLS)
+			}
+			if tc.wantALPN == "" {
+				if len(metadata.ALPN) != 0 {
+					t.Fatalf("ALPN = %#v, want empty", metadata.ALPN)
+				}
+			} else if len(metadata.ALPN) != 1 || metadata.ALPN[0] != tc.wantALPN {
+				t.Fatalf("ALPN = %#v, want [%s]", metadata.ALPN, tc.wantALPN)
+			}
+		})
+	}
+}
+
+func TestAnalyzeNginxIngressProtocolAndSSLPassthrough(t *testing.T) {
+	cases := []struct {
+		name            string
+		className       string
+		controller      string
+		annotations     map[string]string
+		wantProto       string
+		wantVersion     string
+		wantTLS         bool
+		wantPassthrough bool
+		wantALPN        string
+	}{
+		{
+			name:        "nginx class declared via ConfigMap defaults to HTTP/1.1",
+			className:   "nginx",
+			wantProto:   "HTTP",
+			wantVersion: "HTTP1",
+			wantALPN:    "http/1.1",
+		},
+		{
+			name:        "custom class backed by k8s.io/ingress-nginx controller defaults to HTTP/1.1",
+			className:   "public-edge",
+			controller:  "k8s.io/ingress-nginx",
+			wantProto:   "HTTP",
+			wantVersion: "HTTP1",
+			wantALPN:    "http/1.1",
+		},
+		{
+			name:        "HTTPS backend-protocol sets backendTls HTTP/1.1",
+			className:   "nginx",
+			annotations: map[string]string{"nginx.ingress.kubernetes.io/backend-protocol": "HTTPS"},
+			wantProto:   "HTTPS",
+			wantVersion: "HTTP1",
+			wantTLS:     true,
+			wantALPN:    "http/1.1",
+		},
+		{
+			name:        "GRPC backend-protocol marks GRPC h2",
+			className:   "nginx",
+			annotations: map[string]string{"nginx.ingress.kubernetes.io/backend-protocol": "GRPC"},
+			wantProto:   "GRPC",
+			wantVersion: "GRPC",
+			wantALPN:    "h2",
+		},
+		{
+			name:        "GRPCS backend-protocol marks HTTPS GRPC h2",
+			className:   "nginx",
+			annotations: map[string]string{"nginx.ingress.kubernetes.io/backend-protocol": "GRPCS"},
+			wantProto:   "HTTPS",
+			wantVersion: "GRPC",
+			wantTLS:     true,
+			wantALPN:    "h2",
+		},
+		{
+			name:            "ssl-passthrough sets tlsPassthrough and clears backend protocol",
+			className:       "nginx",
+			annotations:     map[string]string{"nginx.ingress.kubernetes.io/ssl-passthrough": "true", "nginx.ingress.kubernetes.io/backend-protocol": "HTTPS"},
+			wantPassthrough: true,
+		},
+		{
+			name:            "ssl-passthrough numeric 1 parses true via strconv.ParseBool",
+			className:       "nginx",
+			annotations:     map[string]string{"nginx.ingress.kubernetes.io/ssl-passthrough": "1"},
+			wantPassthrough: true,
+		},
+		{
+			name:            "ssl-passthrough single-letter T parses true via strconv.ParseBool",
+			className:       "nginx",
+			annotations:     map[string]string{"nginx.ingress.kubernetes.io/ssl-passthrough": "T"},
+			wantPassthrough: true,
+		},
+		{
+			name:        "ssl-passthrough malformed value fails closed",
+			className:   "nginx",
+			annotations: map[string]string{"nginx.ingress.kubernetes.io/ssl-passthrough": "yes"},
+		},
+		{
+			name:        "canary Ingress fails closed instead of defaulting to HTTP/1.1",
+			className:   "nginx",
+			annotations: map[string]string{"nginx.ingress.kubernetes.io/canary": "true"},
+		},
+		{
+			name:        "proxy-http-version 1.0 preserves HTTP1 without asserting http/1.1 ALPN",
+			className:   "nginx",
+			annotations: map[string]string{"nginx.ingress.kubernetes.io/backend-protocol": "HTTPS", "nginx.ingress.kubernetes.io/proxy-http-version": "1.0"},
+			wantProto:   "HTTPS",
+			wantVersion: "HTTP1",
+			wantTLS:     true,
+		},
+		{
+			name:        "non-HTTP backend-protocol like FCGI leaves version empty to fail closed",
+			className:   "nginx",
+			annotations: map[string]string{"nginx.ingress.kubernetes.io/backend-protocol": "FCGI"},
+			wantProto:   "FCGI",
+		},
+		{
+			name:       "F5 nginx.org controller does not assume k8s.io/ingress-nginx defaults",
+			className:  "nginx",
+			controller: "nginx.org/ingress-controller",
+		},
+		{
+			name:       "unrelated custom IngressClass fails closed",
+			className:  "traefik",
+			controller: "traefik.io/ingress-controller",
+		},
+		{
+			name:        "stale nginx annotation on explicit non-nginx class without IngressClass object fails closed",
+			className:   "traefik",
+			annotations: map[string]string{"nginx.ingress.kubernetes.io/ssl-passthrough": "false"},
+		},
+	}
+
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			objects := Objects{
+				Services:                         []corev1.Service{serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, nil, servicePort("http", 80))},
+				Ingresses:                        []networkingv1.Ingress{ingress("default", "public-ing", tc.className, "web-svc", tc.annotations)},
+				InternetAccessibleIngressClasses: []string{tc.className},
+			}
+			if tc.controller != "" {
+				objects.IngressClasses = []networkingv1.IngressClass{{
+					ObjectMeta: metav1.ObjectMeta{Name: tc.className},
+					Spec:       networkingv1.IngressClassSpec{Controller: tc.controller},
+				}}
+			}
+			got := Analyze(inv, objects)
+			metadata := got[resourceRef("default", "web", "app", "container", "")].Routes[0]
+			if metadata.BackendProtocol != tc.wantProto ||
+				metadata.BackendProtocolVersion != tc.wantVersion ||
+				metadata.BackendTLS != tc.wantTLS ||
+				metadata.TLSPassthrough != tc.wantPassthrough {
+				t.Fatalf("metadata = %#v, want proto=%q version=%q tls=%v passthrough=%v", metadata, tc.wantProto, tc.wantVersion, tc.wantTLS, tc.wantPassthrough)
+			}
+			if tc.wantALPN == "" {
+				if len(metadata.ALPN) != 0 {
+					t.Fatalf("ALPN = %#v, want empty", metadata.ALPN)
+				}
+			} else if len(metadata.ALPN) != 1 || metadata.ALPN[0] != tc.wantALPN {
+				t.Fatalf("ALPN = %#v, want [%s]", metadata.ALPN, tc.wantALPN)
+			}
+		})
+	}
+}
+
+func TestAnalyzeMergesMultiplePublicRoutesRegardlessOfOrder(t *testing.T) {
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	h2 := "HTTP2"
+	svc := serviceWithPortsAndAnnotations(
+		"default", "web-svc", map[string]string{"app": "web"}, nil,
+		corev1.ServicePort{Name: "http", Port: 80, TargetPort: intstrFromInt(8080), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "h2", Port: 443, TargetPort: intstrFromInt(8443), Protocol: corev1.ProtocolTCP, AppProtocol: &h2},
+	)
+	ing1 := ingress("default", "http1-ing", "nginx", "web-svc", nil)
+	ing2 := ingress("default", "passthrough-ing", "nginx", "web-svc", map[string]string{"nginx.ingress.kubernetes.io/ssl-passthrough": "true"})
+	gw := gateway("default", "public-gw", "gke-l7-regional-external-managed")
+	gwRoute := routeWithBackendRef("HTTPRoute", "default", "h2-route", "public-gw", map[string]any{"name": "web-svc", "port": int64(443)})
+
+	for _, order := range [][]networkingv1.Ingress{{ing1, ing2}, {ing2, ing1}} {
+		got := Analyze(inv, Objects{
+			Services:                         []corev1.Service{svc},
+			Ingresses:                        order,
+			InternetAccessibleIngressClasses: []string{"nginx"},
+			Unstructured:                     []unstructured.Unstructured{gw, gwRoute},
+		})
+		exposure := got[resourceRef("default", "web", "app", "container", "")]
+		if len(exposure.Routes) != 3 {
+			t.Fatalf("len(Routes) = %d (%#v), want all 3 public routes preserved", len(exposure.Routes), exposure.Routes)
+		}
+		var sawHTTP1, sawHTTP2, sawPassthrough bool
+		for _, r := range exposure.Routes {
+			if r.BackendProtocolVersion == "HTTP1" {
+				sawHTTP1 = true
+			}
+			if r.BackendProtocolVersion == "HTTP2" {
+				sawHTTP2 = true
+			}
+			if r.TLSPassthrough {
+				sawPassthrough = true
+			}
+		}
+		if !sawHTTP1 || !sawHTTP2 || !sawPassthrough {
+			t.Fatalf("merged routes missing protocol diversity: http1=%v http2=%v passthrough=%v routes=%#v", sawHTTP1, sawHTTP2, sawPassthrough, exposure.Routes)
+		}
+	}
+}
+
+func TestAnalyzeGKEGatewayBackendTLSPolicyAndZeroWeightBackend(t *testing.T) {
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	svc := serviceWithPortsAndAnnotations(
+		"default", "web-svc", map[string]string{"app": "web"}, nil,
+		corev1.ServicePort{Name: "tls-port", Port: 8443, TargetPort: intstrFromInt(8443), Protocol: corev1.ProtocolTCP},
+		corev1.ServicePort{Name: "plain-port", Port: 80, TargetPort: intstrFromInt(8080), Protocol: corev1.ProtocolTCP},
+	)
+	tlsPolicy := unstructuredWithGroup("gateway.networking.k8s.io/v1alpha3", "BackendTLSPolicy", "default", "web-tls", map[string]any{
+		"targetRefs": []any{map[string]any{"group": "", "kind": "Service", "name": "web-svc", "sectionName": "tls-port"}},
+	})
+	// Route has tls-port weight 100 and plain-port weight 0 (must ignore weight 0).
+	gwRoute := unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "HTTPRoute",
+		"metadata":   map[string]any{"namespace": "default", "name": "weighted-route"},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": "public-gw"}},
+			"rules": []any{map[string]any{
+				"backendRefs": []any{
+					map[string]any{"name": "web-svc", "port": int64(8443), "weight": int64(100)},
+					map[string]any{"name": "web-svc", "port": int64(80), "weight": int64(0)},
+				},
+			}},
+		},
+	}}
+	got := Analyze(inv, Objects{
+		Services: []corev1.Service{svc},
+		Unstructured: []unstructured.Unstructured{
+			gateway("default", "public-gw", "gke-l7-regional-external-managed"),
+			gwRoute,
+			tlsPolicy,
+		},
+	})
+	exposure := got[resourceRef("default", "web", "app", "container", "")]
+	if len(exposure.Routes) != 1 {
+		t.Fatalf("Routes = %#v, want only non-zero-weight port 8443", exposure.Routes)
+	}
+	r := exposure.Routes[0]
+	if r.BackendServicePort != 8443 || r.BackendProtocol != "HTTPS" || !r.BackendTLS || r.BackendProtocolVersion != "HTTP1" {
+		t.Fatalf("BackendTLSPolicy route = %#v, want HTTPS/HTTP1 with BackendTLS on port 8443", r)
 	}
 }
 

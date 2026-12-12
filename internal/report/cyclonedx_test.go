@@ -486,6 +486,42 @@ func TestToCycloneDXOmitsAssetInternetReachableWhenUnassessed(t *testing.T) {
 	}
 }
 
+func TestToCycloneDXEmitsTlsPassthroughProperty(t *testing.T) {
+	http1 := model.RouteMetadata{BackendProtocol: "HTTP", BackendProtocolVersion: "HTTP1", ALPN: []string{"http/1.1"}}
+	http2 := model.RouteMetadata{BackendProtocol: "HTTPS", BackendProtocolVersion: "HTTP2", ALPN: []string{"h2"}}
+	passthrough := model.RouteMetadata{Kind: "Ingress", Name: "passthrough-ing", TLSPassthrough: true}
+	unknown := model.RouteMetadata{Kind: "Ingress", Name: "unknown-ing"}
+
+	// Passthrough wins and suppresses scalar HTTP1 regardless of route ordering.
+	for _, routes := range [][]model.RouteMetadata{{passthrough}, {http1, passthrough}, {passthrough, http1}} {
+		rep := sampleCycloneDXReport()
+		rep.Resources[0].Exposure.Routes = routes
+		doc := ToCycloneDX(rep)
+		props := propMap(doc.Components[0].Properties)
+		if props["vdr:exposedTlsPassthrough"] != "true" {
+			t.Fatalf("routes=%#v: vdr:exposedTlsPassthrough = %q, want true", routes, props["vdr:exposedTlsPassthrough"])
+		}
+		for _, suppressed := range []string{"vdr:exposedBackendProtocol", "vdr:exposedBackendProtocolVersion", "vdr:exposedBackendAlpn"} {
+			if got, ok := props[suppressed]; ok {
+				t.Fatalf("routes=%#v: expected %s omitted on TLS passthrough, got %q", routes, suppressed, got)
+			}
+		}
+	}
+
+	// Conflicting protocols or known+unknown routes withhold conflicting scalar claims in every ordering.
+	for _, routes := range [][]model.RouteMetadata{{http1, http2}, {http2, http1}, {http1, unknown}, {unknown, http1}} {
+		rep := sampleCycloneDXReport()
+		rep.Resources[0].Exposure.Routes = routes
+		doc := ToCycloneDX(rep)
+		props := propMap(doc.Components[0].Properties)
+		for _, key := range []string{"vdr:exposedBackendProtocol", "vdr:exposedBackendProtocolVersion", "vdr:exposedBackendAlpn", "vdr:exposedTlsPassthrough"} {
+			if got, ok := props[key]; ok {
+				t.Fatalf("routes=%#v: expected %s omitted on mixed/unknown routes, got %q", routes, key, got)
+			}
+		}
+	}
+}
+
 func findVuln(t *testing.T, doc cdxDocument, id string) cdxVulnerability {
 	t.Helper()
 	for _, v := range doc.Vulnerabilities {
