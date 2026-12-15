@@ -510,6 +510,65 @@ func TestParseECSSource(t *testing.T) {
 	if cfg.View != "resources" {
 		t.Fatalf("View = %q", cfg.View)
 	}
+	if cfg.ECSTaskDefinitionScope != ECSTaskDefinitionScopeInUse {
+		t.Fatalf("ECSTaskDefinitionScope = %q, want %q", cfg.ECSTaskDefinitionScope, ECSTaskDefinitionScopeInUse)
+	}
+}
+
+func TestParseECSTaskDefinitionScope(t *testing.T) {
+	for _, tc := range []struct {
+		arg  string
+		want string
+	}{
+		{arg: "in-use", want: ECSTaskDefinitionScopeInUse},
+		{arg: "latest", want: ECSTaskDefinitionScopeLatest},
+		{arg: "all", want: ECSTaskDefinitionScopeAll},
+		{arg: " LATEST ", want: ECSTaskDefinitionScopeLatest},
+	} {
+		t.Run(tc.arg, func(t *testing.T) {
+			cfg, err := Parse([]string{"ecs", "--region", "us-east-1", "--task-definition-scope", tc.arg})
+			if err != nil {
+				t.Fatalf("Parse returned error: %v", err)
+			}
+			if cfg.ECSTaskDefinitionScope != tc.want {
+				t.Fatalf("ECSTaskDefinitionScope = %q, want %q", cfg.ECSTaskDefinitionScope, tc.want)
+			}
+		})
+	}
+
+	if _, err := Parse([]string{"ecs", "--region", "us-east-1", "--task-definition-scope", "running"}); err == nil || !strings.Contains(err.Error(), "invalid task-definition-scope") {
+		t.Fatalf("error = %v, want invalid task-definition-scope", err)
+	}
+
+	for _, args := range [][]string{
+		{"k8s", "--task-definition-scope", "latest"},
+		{"k8s-compliance", "--task-definition-scope", "latest"},
+		{"cloudrun", "--project", "p", "--region", "us-east4", "--task-definition-scope", "latest"},
+		{"lambda", "--region", "us-east-1", "--task-definition-scope", "latest"},
+		{"image", "--task-definition-scope", "latest", "nginx:1.25"},
+		{"helm", "./chart", "--task-definition-scope", "latest"},
+		{"swarm", "--services-file", "services.json", "--context-name", "swarm/prod", "--task-definition-scope", "latest"},
+	} {
+		t.Run("rejected on "+args[0], func(t *testing.T) {
+			_, err := Parse(args)
+			if err == nil || !strings.Contains(err.Error(), "--task-definition-scope") {
+				t.Fatalf("error = %v, want --task-definition-scope rejection", err)
+			}
+		})
+	}
+
+	if _, err := Parse([]string{"ecs", "--region", "us-east-1", "--task-definitions", "latest"}); err == nil || !strings.Contains(err.Error(), "--task-definition-scope") {
+		t.Fatalf("typo suggestion error = %v, want --task-definition-scope suggestion", err)
+	}
+
+	var helpOut bytes.Buffer
+	_, err := ParseWithOutput([]string{"ecs", "--help"}, &helpOut)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("help error = %v, want flag.ErrHelp", err)
+	}
+	if !strings.Contains(helpOut.String(), "--task-definition-scope SCOPE") {
+		t.Fatalf("ecs help output missing --task-definition-scope:\n%s", helpOut.String())
+	}
 }
 
 func TestParseECSRejectsKubernetesAndCloudRunFlags(t *testing.T) {

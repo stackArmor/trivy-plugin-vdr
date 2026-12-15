@@ -67,6 +67,7 @@ trivy vdr cloudrun --project my-gcp-project --region us-east4 --include-function
 trivy vdr cloudrun --project my-gcp-project --region us-east4 --reachability-only --output vdr-cloudrun-reachability.json
 trivy vdr cloudrun --project my-gcp-project --region us-east4 --scan-reachability-only --output vdr-cloudrun-scan-reachability.json
 trivy vdr ecs --region us-east-1 --region us-gov-west-1 --output vdr-ecs.json
+trivy vdr ecs --region us-east-1 --task-definition-scope latest --output vdr-ecs-latest.json
 trivy vdr ecs --region us-east-1 --view resources --reachability-only --output vdr-ecs-reachability.json
 trivy vdr lambda --aws-profile production --output vdr-lambda.json
 trivy vdr lambda --region us-east-1 --region us-west-2 --reachability-only
@@ -114,6 +115,14 @@ manages their runtime image.
 - When functions are excluded, the report records a warning naming how many were
   skipped, so the omission stays visible in the evidence.
 - `--include-functions` is only valid for the `cloudrun` source.
+
+## AWS ECS task definition scope
+
+Because AWS ECS retains superseded task definition revisions as `ACTIVE` by default (even after ECR lifecycle policies expire their images), `trivy vdr ecs` scopes inventory with `--task-definition-scope` (valid for source `ecs` only):
+
+- `in-use` **(default)**: scans only task definitions referenced by active ECS services (including active deployments and task sets) or currently running ECS tasks.
+- `latest`: scans `in-use` task definitions plus the latest `ACTIVE` revision of each task-definition family in the region (useful for EventBridge-scheduled or on-demand batch task definitions that are idle at scan time).
+- `all`: scans every `ACTIVE` task definition revision across the region (legacy behavior).
 
 ## AWS Lambda container functions
 
@@ -386,7 +395,7 @@ Notes:
 
 The ECS source uses AWS APIs rather than Kubernetes RBAC. The identity running `trivy vdr ecs` should have read-only permissions in each scanned region:
 
-- `ecs:ListTaskDefinitions`
+- `ecs:ListTaskDefinitions` (when using `--task-definition-scope latest` or `all`)
 - `ecs:DescribeTaskDefinition`
 - `ecs:ListClusters`
 - `ecs:ListServices`

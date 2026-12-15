@@ -113,6 +113,56 @@ func TestRunK8sSetsExcludeNamespacesInK8sOptions(t *testing.T) {
 	}
 }
 
+func TestRunECSSetsTaskDefinitionScopeInECSOptions(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "main.go", nil, 0)
+	if err != nil {
+		t.Fatalf("ParseFile returned error: %v", err)
+	}
+
+	var found bool
+	ast.Inspect(file, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "runECS" {
+			return true
+		}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			comp, ok := n.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			sel, ok := comp.Type.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "Options" {
+				return true
+			}
+			for _, elt := range comp.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				key, ok := kv.Key.(*ast.Ident)
+				if !ok || key.Name != "TaskDefinitionScope" {
+					continue
+				}
+				call, ok := kv.Value.(*ast.CallExpr)
+				if !ok || len(call.Args) != 1 {
+					continue
+				}
+				val, ok := call.Args[0].(*ast.SelectorExpr)
+				if ok && val.Sel.Name == "ECSTaskDefinitionScope" {
+					found = true
+				}
+			}
+			return true
+		})
+		return false
+	})
+
+	if !found {
+		t.Fatal("runECS does not set TaskDefinitionScope in ecs.Options")
+	}
+}
+
 func TestApplySecurityRequirementsCeilingSelectsSource(t *testing.T) {
 	configMap := map[string]string{"securityRequirementsCeiling": "cr-m_ir-m_ar-m"}
 	for _, tc := range []struct {

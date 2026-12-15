@@ -1,11 +1,36 @@
 package ecs
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"strings"
+)
 
 const Provider = "aws-ecs"
 
+type TaskDefinitionScope string
+
+const (
+	TaskDefinitionScopeInUse  TaskDefinitionScope = "in-use"
+	TaskDefinitionScopeLatest TaskDefinitionScope = "latest"
+	TaskDefinitionScopeAll    TaskDefinitionScope = "all"
+)
+
+func ParseTaskDefinitionScope(value string) (TaskDefinitionScope, error) {
+	normalized := TaskDefinitionScope(strings.ToLower(strings.TrimSpace(value)))
+	switch normalized {
+	case "", TaskDefinitionScopeInUse:
+		return TaskDefinitionScopeInUse, nil
+	case TaskDefinitionScopeLatest, TaskDefinitionScopeAll:
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("invalid task-definition-scope %q: must be in-use, latest, or all", value)
+	}
+}
+
 type Options struct {
-	Regions []string
+	Regions             []string
+	TaskDefinitionScope TaskDefinitionScope
 }
 
 type TaskDefinition struct {
@@ -58,6 +83,10 @@ type EnvironmentFileRef struct {
 
 type InventoryClient interface {
 	ListTaskDefinitions(ctx context.Context, region string) ([]TaskDefinition, error)
+}
+
+type ScopedInventoryClient interface {
+	ListTaskDefinitionsWithScope(ctx context.Context, region string, scope TaskDefinitionScope) ([]TaskDefinition, []string, error)
 }
 
 type Collector struct {

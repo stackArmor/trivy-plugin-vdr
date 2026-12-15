@@ -25,17 +25,32 @@ func (c Collector) CollectResources(ctx context.Context, opts Options) (*model.I
 	if len(opts.Regions) == 0 {
 		return nil, nil, errors.New("ecs region is required")
 	}
+	scope, err := ParseTaskDefinitionScope(string(opts.TaskDefinitionScope))
+	if err != nil {
+		return nil, nil, err
+	}
 
-	var allTaskDefinitions []TaskDefinition
 	var collectedTaskDefinitions []TaskDefinition
+	var scopeWarnings []string
+	scopedClient, hasScopedClient := c.Client.(ScopedInventoryClient)
 	for _, region := range opts.Regions {
 		region = strings.TrimSpace(region)
 		if region == "" {
 			return nil, nil, errors.New("ecs region entries cannot be empty")
 		}
-		taskDefinitions, err := c.Client.ListTaskDefinitions(ctx, region)
+		var taskDefinitions []TaskDefinition
+		if hasScopedClient {
+			var warnings []string
+			taskDefinitions, warnings, err = scopedClient.ListTaskDefinitionsWithScope(ctx, region, scope)
+			scopeWarnings = append(scopeWarnings, warnings...)
+		} else {
+			taskDefinitions, err = c.Client.ListTaskDefinitions(ctx, region)
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("list ecs task definitions in %s: %w", region, err)
+		}
+		if hasScopedClient && scope == TaskDefinitionScopeInUse && len(taskDefinitions) == 0 {
+			scopeWarnings = append(scopeWarnings, fmt.Sprintf("ECS in %s: no task definitions are referenced by active services or running tasks (task-definition-scope=%s); rerun with --task-definition-scope latest or --task-definition-scope all to include unreferenced ACTIVE task definitions", region, TaskDefinitionScopeInUse))
 		}
 		for _, taskDefinition := range taskDefinitions {
 			if taskDefinition.Region == "" {
@@ -43,13 +58,13 @@ func (c Collector) CollectResources(ctx context.Context, opts Options) (*model.I
 			}
 			collectedTaskDefinitions = append(collectedTaskDefinitions, taskDefinition)
 		}
-		allTaskDefinitions = append(allTaskDefinitions, taskDefinitions...)
 	}
 	inventory := buildInventoryFromTaskDefinitions(collectedTaskDefinitions)
 	cloud, cloudWarnings := cloudContext(opts.Regions, collectedTaskDefinitions)
 	inventory.Cloud = cloud
+	inventory.Warnings = append(inventory.Warnings, scopeWarnings...)
 	inventory.Warnings = append(inventory.Warnings, cloudWarnings...)
-	return inventory, allTaskDefinitions, nil
+	return inventory, collectedTaskDefinitions, nil
 }
 
 func buildInventoryFromTaskDefinitions(taskDefinitions []TaskDefinition) *model.Inventory {

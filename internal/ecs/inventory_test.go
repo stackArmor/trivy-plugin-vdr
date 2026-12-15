@@ -3,6 +3,7 @@ package ecs
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stackArmor/trivy-plugin-vdr/internal/model"
@@ -131,4 +132,55 @@ type fakeInventoryClient struct {
 
 func (f *fakeInventoryClient) ListTaskDefinitions(ctx context.Context, region string) ([]TaskDefinition, error) {
 	return append([]TaskDefinition(nil), f.taskDefinitions[region]...), nil
+}
+
+func TestInventoryUsesScopedClientAndWarnsWhenInUseEmpty(t *testing.T) {
+	client := &fakeScopedInventoryClient{
+		taskDefinitions: map[string][]TaskDefinition{},
+	}
+
+	got, _, err := (Collector{Client: client}).CollectResources(context.Background(), Options{Regions: []string{"us-east-1"}})
+	if err != nil {
+		t.Fatalf("CollectResources returned error: %v", err)
+	}
+	if client.lastScope != TaskDefinitionScopeInUse {
+		t.Fatalf("scope = %q, want %q", client.lastScope, TaskDefinitionScopeInUse)
+	}
+	if len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "--task-definition-scope latest") {
+		t.Fatalf("warnings = %v, want guidance pointing to --task-definition-scope latest/all", got.Warnings)
+	}
+
+	_, _, err = (Collector{Client: client}).CollectResources(context.Background(), Options{
+		Regions:             []string{"us-east-1"},
+		TaskDefinitionScope: TaskDefinitionScopeLatest,
+	})
+	if err != nil {
+		t.Fatalf("CollectResources(latest) returned error: %v", err)
+	}
+	if client.lastScope != TaskDefinitionScopeLatest {
+		t.Fatalf("scope = %q, want %q", client.lastScope, TaskDefinitionScopeLatest)
+	}
+
+	_, _, err = (Collector{Client: client}).CollectResources(context.Background(), Options{
+		Regions:             []string{"us-east-1"},
+		TaskDefinitionScope: "invalid",
+	})
+	if err == nil || !strings.Contains(err.Error(), "task-definition-scope") {
+		t.Fatalf("error = %v, want invalid task-definition-scope error", err)
+	}
+}
+
+type fakeScopedInventoryClient struct {
+	taskDefinitions map[string][]TaskDefinition
+	warnings        []string
+	lastScope       TaskDefinitionScope
+}
+
+func (f *fakeScopedInventoryClient) ListTaskDefinitions(ctx context.Context, region string) ([]TaskDefinition, error) {
+	return append([]TaskDefinition(nil), f.taskDefinitions[region]...), nil
+}
+
+func (f *fakeScopedInventoryClient) ListTaskDefinitionsWithScope(ctx context.Context, region string, scope TaskDefinitionScope) ([]TaskDefinition, []string, error) {
+	f.lastScope = scope
+	return append([]TaskDefinition(nil), f.taskDefinitions[region]...), append([]string(nil), f.warnings...), nil
 }

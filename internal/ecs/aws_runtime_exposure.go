@@ -3,6 +3,8 @@ package ecs
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsec2 "github.com/aws/aws-sdk-go-v2/service/ec2"
@@ -11,6 +13,14 @@ import (
 	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
 	elbv2 "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
 	elbtypes "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2/types"
+)
+
+const (
+	ecsListPageSize                   int32 = 100
+	maxDescribeServicesBatch                = 10
+	maxDescribeTasksBatch                   = 100
+	maxDescribeNetworkInterfacesBatch       = 200
+	maxDescribeSecurityGroupsBatch          = 200
 )
 
 type ecsRuntimeAPI interface {
@@ -31,58 +41,172 @@ type ec2API interface {
 	DescribeSecurityGroups(ctx context.Context, input *awsec2.DescribeSecurityGroupsInput, optFns ...func(*awsec2.Options)) (*awsec2.DescribeSecurityGroupsOutput, error)
 }
 
+type clusterRuntimeSnapshot struct {
+	Cluster  string
+	Services []ecstypes.Service
+	Tasks    []ecstypes.Task
+}
+
+type regionRuntimeSnapshot struct {
+	Clusters []clusterRuntimeSnapshot
+}
+
 type awsRuntimeClient struct {
 	ecs ecsRuntimeAPI
 }
 
 func (c awsRuntimeClient) CollectRuntimeSignals(ctx context.Context, region string) ([]RuntimeSignal, error) {
-	clusters, err := c.listClusters(ctx)
+	snapshot, err := c.collectRegionSnapshot(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var signals []RuntimeSignal
+	return runtimeSignalsFromSnapshot(snapshot), nil
+}
+
+func (c awsRuntimeClient) collectRegionSnapshot(ctx context.Context) (regionRuntimeSnapshot, error) {
+	clusters, err := c.listClusters(ctx)
+	if err != nil {
+		return regionRuntimeSnapshot{}, err
+	}
+	snapshot := regionRuntimeSnapshot{
+		Clusters: make([]clusterRuntimeSnapshot, 0, len(clusters)),
+	}
 	for _, cluster := range clusters {
 		services, err := c.listServices(ctx, cluster)
 		if err != nil {
-			return nil, err
-		}
-		for _, service := range services {
-			if aws.ToString(service.TaskDefinition) == "" {
-				continue
-			}
-			signals = append(signals, RuntimeSignal{
-				TaskDefinitionArn: aws.ToString(service.TaskDefinition),
-				Source:            RuntimeSourceService,
-				Cluster:           cluster,
-				Service:           aws.ToString(service.ServiceName),
-				DesiredCount:      service.DesiredCount,
-				RunningCount:      service.RunningCount,
-			})
+			return regionRuntimeSnapshot{}, err
 		}
 		tasks, err := c.listRunningTasks(ctx, cluster)
 		if err != nil {
-			return nil, err
+			return regionRuntimeSnapshot{}, err
 		}
-		for _, task := range tasks {
+		snapshot.Clusters = append(snapshot.Clusters, clusterRuntimeSnapshot{
+			Cluster:  cluster,
+			Services: services,
+			Tasks:    tasks,
+		})
+	}
+	return snapshot, nil
+}
+
+func isInactiveECSStatus(status *string) bool {
+	return strings.EqualFold(strings.TrimSpace(aws.ToString(status)), "INACTIVE")
+}
+
+func referencedTaskDefinitionARNs(snapshot regionRuntimeSnapshot) []string {
+	var arns []string
+	for _, cluster := range snapshot.Clusters {
+		for _, service := range cluster.Services {
+			if isInactiveECSStatus(service.Status) {
+				continue
+			}
+			arns = append(arns, aws.ToString(service.TaskDefinition))
+			for _, deployment := range service.Deployments {
+				if isInactiveECSStatus(deployment.Status) {
+					continue
+				}
+				arns = append(arns, aws.ToString(deployment.TaskDefinition))
+			}
+			for _, taskSet := range service.TaskSets {
+				if isInactiveECSStatus(taskSet.Status) {
+					continue
+				}
+				arns = append(arns, aws.ToString(taskSet.TaskDefinition))
+			}
+		}
+		for _, task := range cluster.Tasks {
+			arns = append(arns, aws.ToString(task.TaskDefinitionArn))
+		}
+	}
+	return uniqueSortedStrings(arns)
+}
+
+func runtimeSignalsFromSnapshot(snapshot regionRuntimeSnapshot) []RuntimeSignal {
+	var signals []RuntimeSignal
+	for _, cluster := range snapshot.Clusters {
+		for _, service := range cluster.Services {
+			if isInactiveECSStatus(service.Status) {
+				continue
+			}
+			serviceName := aws.ToString(service.ServiceName)
+			seenTaskDefs := map[string]struct{}{}
+			if td := aws.ToString(service.TaskDefinition); td != "" {
+				seenTaskDefs[td] = struct{}{}
+				signals = append(signals, RuntimeSignal{
+					TaskDefinitionArn: td,
+					Source:            RuntimeSourceService,
+					Cluster:           cluster.Cluster,
+					Service:           serviceName,
+					DesiredCount:      service.DesiredCount,
+					RunningCount:      service.RunningCount,
+				})
+			}
+			for _, deployment := range service.Deployments {
+				if isInactiveECSStatus(deployment.Status) {
+					continue
+				}
+				td := aws.ToString(deployment.TaskDefinition)
+				if td == "" {
+					continue
+				}
+				if _, ok := seenTaskDefs[td]; ok {
+					continue
+				}
+				seenTaskDefs[td] = struct{}{}
+				signals = append(signals, RuntimeSignal{
+					TaskDefinitionArn: td,
+					Source:            RuntimeSourceService,
+					Cluster:           cluster.Cluster,
+					Service:           serviceName,
+					DesiredCount:      deployment.DesiredCount,
+					RunningCount:      deployment.RunningCount,
+				})
+			}
+			for _, taskSet := range service.TaskSets {
+				if isInactiveECSStatus(taskSet.Status) {
+					continue
+				}
+				td := aws.ToString(taskSet.TaskDefinition)
+				if td == "" {
+					continue
+				}
+				if _, ok := seenTaskDefs[td]; ok {
+					continue
+				}
+				seenTaskDefs[td] = struct{}{}
+				signals = append(signals, RuntimeSignal{
+					TaskDefinitionArn: td,
+					Source:            RuntimeSourceService,
+					Cluster:           cluster.Cluster,
+					Service:           serviceName,
+					DesiredCount:      taskSet.ComputedDesiredCount,
+					RunningCount:      taskSet.RunningCount,
+				})
+			}
+		}
+		for _, task := range cluster.Tasks {
 			if aws.ToString(task.TaskDefinitionArn) == "" {
 				continue
 			}
 			signals = append(signals, RuntimeSignal{
 				TaskDefinitionArn: aws.ToString(task.TaskDefinitionArn),
 				Source:            RuntimeSourceStandaloneTask,
-				Cluster:           cluster,
+				Cluster:           cluster.Cluster,
 				TaskArn:           aws.ToString(task.TaskArn),
 			})
 		}
 	}
-	return signals, nil
+	return signals
 }
 
 func (c awsRuntimeClient) listClusters(ctx context.Context) ([]string, error) {
 	var clusters []string
 	var nextToken *string
 	for {
-		out, err := c.ecs.ListClusters(ctx, &awsecs.ListClustersInput{NextToken: nextToken})
+		out, err := c.ecs.ListClusters(ctx, &awsecs.ListClustersInput{
+			MaxResults: aws.Int32(ecsListPageSize),
+			NextToken:  nextToken,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("list ECS clusters: %w", err)
 		}
@@ -98,7 +222,11 @@ func (c awsRuntimeClient) listServices(ctx context.Context, cluster string) ([]e
 	var serviceARNs []string
 	var nextToken *string
 	for {
-		out, err := c.ecs.ListServices(ctx, &awsecs.ListServicesInput{Cluster: aws.String(cluster), NextToken: nextToken})
+		out, err := c.ecs.ListServices(ctx, &awsecs.ListServicesInput{
+			Cluster:    aws.String(cluster),
+			MaxResults: aws.Int32(ecsListPageSize),
+			NextToken:  nextToken,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("list ECS services in %s: %w", cluster, err)
 		}
@@ -111,18 +239,27 @@ func (c awsRuntimeClient) listServices(ctx context.Context, cluster string) ([]e
 	if len(serviceARNs) == 0 {
 		return nil, nil
 	}
-	out, err := c.ecs.DescribeServices(ctx, &awsecs.DescribeServicesInput{Cluster: aws.String(cluster), Services: serviceARNs})
-	if err != nil {
-		return nil, fmt.Errorf("describe ECS services in %s: %w", cluster, err)
+	services := make([]ecstypes.Service, 0, len(serviceARNs))
+	for _, batch := range chunkStrings(serviceARNs, maxDescribeServicesBatch) {
+		out, err := c.ecs.DescribeServices(ctx, &awsecs.DescribeServicesInput{Cluster: aws.String(cluster), Services: batch})
+		if err != nil {
+			return nil, fmt.Errorf("describe ECS services in %s: %w", cluster, err)
+		}
+		services = append(services, out.Services...)
 	}
-	return out.Services, nil
+	return services, nil
 }
 
 func (c awsRuntimeClient) listRunningTasks(ctx context.Context, cluster string) ([]ecstypes.Task, error) {
 	var taskARNs []string
 	var nextToken *string
 	for {
-		out, err := c.ecs.ListTasks(ctx, &awsecs.ListTasksInput{Cluster: aws.String(cluster), DesiredStatus: ecstypes.DesiredStatusRunning, NextToken: nextToken})
+		out, err := c.ecs.ListTasks(ctx, &awsecs.ListTasksInput{
+			Cluster:       aws.String(cluster),
+			DesiredStatus: ecstypes.DesiredStatusRunning,
+			MaxResults:    aws.Int32(ecsListPageSize),
+			NextToken:     nextToken,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("list running ECS tasks in %s: %w", cluster, err)
 		}
@@ -135,11 +272,15 @@ func (c awsRuntimeClient) listRunningTasks(ctx context.Context, cluster string) 
 	if len(taskARNs) == 0 {
 		return nil, nil
 	}
-	out, err := c.ecs.DescribeTasks(ctx, &awsecs.DescribeTasksInput{Cluster: aws.String(cluster), Tasks: taskARNs})
-	if err != nil {
-		return nil, fmt.Errorf("describe running ECS tasks in %s: %w", cluster, err)
+	tasks := make([]ecstypes.Task, 0, len(taskARNs))
+	for _, batch := range chunkStrings(taskARNs, maxDescribeTasksBatch) {
+		out, err := c.ecs.DescribeTasks(ctx, &awsecs.DescribeTasksInput{Cluster: aws.String(cluster), Tasks: batch})
+		if err != nil {
+			return nil, fmt.Errorf("describe running ECS tasks in %s: %w", cluster, err)
+		}
+		tasks = append(tasks, out.Tasks...)
 	}
-	return out.Tasks, nil
+	return tasks, nil
 }
 
 type awsExposureClient struct {
@@ -149,42 +290,61 @@ type awsExposureClient struct {
 }
 
 func (c awsExposureClient) CollectExposureGraph(ctx context.Context, region string, taskDefinitions []TaskDefinition) (ExposureGraph, error) {
+	snapshot, err := (awsRuntimeClient{ecs: c.ecs}).collectRegionSnapshot(ctx)
+	if err != nil {
+		return ExposureGraph{Ports: taskDefinitionPorts(taskDefinitions)}, err
+	}
+	return c.collectExposureGraphFromSnapshot(ctx, snapshot, taskDefinitions)
+}
+
+func (c awsExposureClient) collectExposureGraphFromSnapshot(ctx context.Context, snapshot regionRuntimeSnapshot, taskDefinitions []TaskDefinition) (ExposureGraph, error) {
 	graph := ExposureGraph{Ports: taskDefinitionPorts(taskDefinitions)}
 	taskDefinitionNames := taskDefinitionNamesByARN(taskDefinitions)
-	runtimeClient := awsRuntimeClient{ecs: c.ecs}
 
-	clusters, err := runtimeClient.listClusters(ctx)
-	if err != nil {
-		return graph, err
-	}
 	var eniIDs []string
-	for _, cluster := range clusters {
-		services, err := runtimeClient.listServices(ctx, cluster)
-		if err != nil {
-			return graph, err
-		}
-		for _, service := range services {
-			name := taskDefinitionNames[aws.ToString(service.TaskDefinition)]
-			if name == "" {
+	for _, cluster := range snapshot.Clusters {
+		for _, service := range cluster.Services {
+			if isInactiveECSStatus(service.Status) {
 				continue
 			}
-			serviceExposure := ECSServiceExposure{
-				Name:               aws.ToString(service.ServiceName),
-				Cluster:            cluster,
-				TaskDefinitionName: name,
-			}
-			for _, lb := range service.LoadBalancers {
-				if aws.ToString(lb.TargetGroupArn) != "" {
-					serviceExposure.TargetGroups = append(serviceExposure.TargetGroups, aws.ToString(lb.TargetGroupArn))
+			serviceName := aws.ToString(service.ServiceName)
+			serviceTargetGroups := targetGroupARNs(service.LoadBalancers)
+			seenTaskDefs := map[string]struct{}{}
+			addServiceExposure := func(tdARN string, lbs []ecstypes.LoadBalancer) {
+				name := taskDefinitionNames[tdARN]
+				if name == "" {
+					return
 				}
+				if _, ok := seenTaskDefs[tdARN]; ok {
+					return
+				}
+				seenTaskDefs[tdARN] = struct{}{}
+				tgs := targetGroupARNs(lbs)
+				if len(tgs) == 0 {
+					tgs = append([]string(nil), serviceTargetGroups...)
+				}
+				graph.Services = append(graph.Services, ECSServiceExposure{
+					Name:               serviceName,
+					Cluster:            cluster.Cluster,
+					TaskDefinitionName: name,
+					TargetGroups:       tgs,
+				})
 			}
-			graph.Services = append(graph.Services, serviceExposure)
+			addServiceExposure(aws.ToString(service.TaskDefinition), service.LoadBalancers)
+			for _, deployment := range service.Deployments {
+				if isInactiveECSStatus(deployment.Status) {
+					continue
+				}
+				addServiceExposure(aws.ToString(deployment.TaskDefinition), service.LoadBalancers)
+			}
+			for _, taskSet := range service.TaskSets {
+				if isInactiveECSStatus(taskSet.Status) {
+					continue
+				}
+				addServiceExposure(aws.ToString(taskSet.TaskDefinition), taskSet.LoadBalancers)
+			}
 		}
-		tasks, err := runtimeClient.listRunningTasks(ctx, cluster)
-		if err != nil {
-			return graph, err
-		}
-		for _, task := range tasks {
+		for _, task := range cluster.Tasks {
 			name := taskDefinitionNames[aws.ToString(task.TaskDefinitionArn)]
 			if name == "" {
 				continue
@@ -210,20 +370,59 @@ func (c awsExposureClient) CollectExposureGraph(ctx context.Context, region stri
 	return graph, nil
 }
 
+func targetGroupARNs(loadBalancers []ecstypes.LoadBalancer) []string {
+	var arns []string
+	for _, lb := range loadBalancers {
+		if arn := aws.ToString(lb.TargetGroupArn); arn != "" {
+			arns = append(arns, arn)
+		}
+	}
+	return arns
+}
+
 func (c awsExposureClient) addLoadBalancers(ctx context.Context, graph *ExposureGraph) error {
-	tgOut, err := c.elb.DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{})
-	if err != nil {
-		return fmt.Errorf("describe target groups: %w", err)
+	hasTargetGroups := false
+	for _, service := range graph.Services {
+		if len(service.TargetGroups) > 0 {
+			hasTargetGroups = true
+			break
+		}
 	}
-	lbOut, err := c.elb.DescribeLoadBalancers(ctx, &elbv2.DescribeLoadBalancersInput{})
-	if err != nil {
-		return fmt.Errorf("describe load balancers: %w", err)
+	if !hasTargetGroups {
+		return nil
 	}
+
+	var targetGroups []elbtypes.TargetGroup
+	var tgMarker *string
+	for {
+		tgOut, err := c.elb.DescribeTargetGroups(ctx, &elbv2.DescribeTargetGroupsInput{Marker: tgMarker})
+		if err != nil {
+			return fmt.Errorf("describe target groups: %w", err)
+		}
+		targetGroups = append(targetGroups, tgOut.TargetGroups...)
+		if tgOut.NextMarker == nil || *tgOut.NextMarker == "" {
+			break
+		}
+		tgMarker = tgOut.NextMarker
+	}
+
 	lbs := map[string]elbtypes.LoadBalancer{}
-	for _, lb := range lbOut.LoadBalancers {
-		lbs[aws.ToString(lb.LoadBalancerArn)] = lb
+	var lbMarker *string
+	for {
+		lbOut, err := c.elb.DescribeLoadBalancers(ctx, &elbv2.DescribeLoadBalancersInput{Marker: lbMarker})
+		if err != nil {
+			return fmt.Errorf("describe load balancers: %w", err)
+		}
+		for _, lb := range lbOut.LoadBalancers {
+			lbs[aws.ToString(lb.LoadBalancerArn)] = lb
+		}
+		if lbOut.NextMarker == nil || *lbOut.NextMarker == "" {
+			break
+		}
+		lbMarker = lbOut.NextMarker
 	}
-	for _, tg := range tgOut.TargetGroups {
+
+	for _, tg := range targetGroups {
 		for _, lbArn := range tg.LoadBalancerArns {
 			lb := lbs[lbArn]
 			graph.LoadBalancers = append(graph.LoadBalancers, LoadBalancerExposure{
@@ -237,45 +436,86 @@ func (c awsExposureClient) addLoadBalancers(ctx context.Context, graph *Exposure
 }
 
 func (c awsExposureClient) addNetworkInterfaces(ctx context.Context, graph *ExposureGraph, eniIDs []string) error {
-	if len(eniIDs) == 0 {
+	uniqueENIs := uniqueSortedStrings(eniIDs)
+	if len(uniqueENIs) == 0 {
 		return nil
 	}
-	eniOut, err := c.ec2.DescribeNetworkInterfaces(ctx, &awsec2.DescribeNetworkInterfacesInput{NetworkInterfaceIds: eniIDs})
-	if err != nil {
-		return fmt.Errorf("describe network interfaces: %w", err)
+	tasksByENI := make(map[string][]int, len(graph.Tasks))
+	for i, task := range graph.Tasks {
+		if task.ENI != "" {
+			tasksByENI[task.ENI] = append(tasksByENI[task.ENI], i)
+		}
 	}
-	securityGroupIDs := map[string]struct{}{}
-	for _, eni := range eniOut.NetworkInterfaces {
-		id := aws.ToString(eni.NetworkInterfaceId)
-		for i := range graph.Tasks {
-			if graph.Tasks[i].ENI != id {
-				continue
-			}
-			if eni.Association != nil {
-				graph.Tasks[i].PublicIP = aws.ToString(eni.Association.PublicIp)
-			}
-			for _, group := range eni.Groups {
-				groupID := aws.ToString(group.GroupId)
-				graph.Tasks[i].SecurityGroups = append(graph.Tasks[i].SecurityGroups, groupID)
-				securityGroupIDs[groupID] = struct{}{}
+	var rawSecurityGroupIDs []string
+	for _, batch := range chunkStrings(uniqueENIs, maxDescribeNetworkInterfacesBatch) {
+		eniOut, err := c.ec2.DescribeNetworkInterfaces(ctx, &awsec2.DescribeNetworkInterfacesInput{NetworkInterfaceIds: batch})
+		if err != nil {
+			return fmt.Errorf("describe network interfaces: %w", err)
+		}
+		for _, eni := range eniOut.NetworkInterfaces {
+			id := aws.ToString(eni.NetworkInterfaceId)
+			for _, taskIdx := range tasksByENI[id] {
+				if eni.Association != nil {
+					graph.Tasks[taskIdx].PublicIP = aws.ToString(eni.Association.PublicIp)
+				}
+				for _, group := range eni.Groups {
+					groupID := aws.ToString(group.GroupId)
+					graph.Tasks[taskIdx].SecurityGroups = append(graph.Tasks[taskIdx].SecurityGroups, groupID)
+					rawSecurityGroupIDs = append(rawSecurityGroupIDs, groupID)
+				}
 			}
 		}
 	}
-	ids := make([]string, 0, len(securityGroupIDs))
-	for id := range securityGroupIDs {
-		ids = append(ids, id)
-	}
+	ids := uniqueSortedStrings(rawSecurityGroupIDs)
 	if len(ids) == 0 {
 		return nil
 	}
-	sgOut, err := c.ec2.DescribeSecurityGroups(ctx, &awsec2.DescribeSecurityGroupsInput{GroupIds: ids})
-	if err != nil {
-		return fmt.Errorf("describe security groups: %w", err)
-	}
-	for _, group := range sgOut.SecurityGroups {
-		graph.SecurityGroups = append(graph.SecurityGroups, convertSecurityGroup(group))
+	for _, batch := range chunkStrings(ids, maxDescribeSecurityGroupsBatch) {
+		sgOut, err := c.ec2.DescribeSecurityGroups(ctx, &awsec2.DescribeSecurityGroupsInput{GroupIds: batch})
+		if err != nil {
+			return fmt.Errorf("describe security groups: %w", err)
+		}
+		for _, group := range sgOut.SecurityGroups {
+			graph.SecurityGroups = append(graph.SecurityGroups, convertSecurityGroup(group))
+		}
 	}
 	return nil
+}
+
+func chunkStrings(values []string, size int) [][]string {
+	if len(values) == 0 || size <= 0 {
+		return nil
+	}
+	chunks := make([][]string, 0, (len(values)+size-1)/size)
+	for start := 0; start < len(values); start += size {
+		end := start + size
+		if end > len(values) {
+			end = len(values)
+		}
+		chunks = append(chunks, values[start:end])
+	}
+	return chunks
+}
+
+func uniqueSortedStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
 }
 
 func taskDefinitionNamesByARN(taskDefinitions []TaskDefinition) map[string]string {

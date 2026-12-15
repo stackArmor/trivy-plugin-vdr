@@ -31,7 +31,7 @@ flowchart TD
 
 ## AWS ECS
 
-The ECS source inventories active task-definition revisions and attaches runtime metadata to each resource. Runtime status values are:
+The ECS source defaults to inventorying task definitions referenced by active ECS services (including active deployments and task sets) or currently running tasks (`--task-definition-scope in-use`), and supports `--task-definition-scope latest` (in-use plus the latest `ACTIVE` revision per family) or `--task-definition-scope all` (every `ACTIVE` revision). Runtime metadata is attached to each resource. Runtime status values are:
 
 - `observed_running`: at least one current running task uses the task definition.
 - `service_desired`: an ECS service desires tasks for the task definition, even if none are running at collection time.

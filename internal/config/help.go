@@ -85,7 +85,7 @@ func sourceDescription(source string) string {
 	case SourceCloudRun:
 		return "Inventory and scan Cloud Run services and jobs in selected regions; Cloud Run functions are excluded unless --include-functions is set."
 	case SourceECS:
-		return "Inventory and scan active AWS ECS task definitions in selected regions."
+		return "Inventory and scan AWS ECS task definitions in selected regions; defaults to task definitions referenced by active services or running tasks (--task-definition-scope in-use)."
 	case SourceLambda:
 		return "Inventory and scan AWS Lambda function versions deployed as container images. Without --region, discover the account's enabled regions using the configured AWS region."
 	case SourceImage:
@@ -138,6 +138,7 @@ func sourceExamples(source string) string {
 	case SourceECS:
 		return `  vdr ecs --region us-east-1
   vdr ecs --region us-east-1 --region us-west-2 --output ecs.json
+  vdr ecs --region us-east-1 --task-definition-scope latest --output ecs.json
   vdr ecs --region us-gov-west-1 --scan-reachability-only --format table`
 	case SourceLambda:
 		return `  vdr lambda --aws-profile prod --output lambda.json
@@ -213,7 +214,7 @@ func sourceHelpSections(source string) []helpSection {
 	case SourceECS:
 		sections = append(sections, helpSection{
 			title: "ECS source",
-			flags: []string{"region", "cloud-config"},
+			flags: []string{"region", "task-definition-scope", "cloud-config"},
 		})
 	case SourceLambda:
 		sections = append(sections, helpSection{
@@ -395,6 +396,7 @@ func helpValueName(name string) string {
 		"repo":                            "URL",
 		"scoring-config":                  "FILE",
 		"security-requirements-ceiling":   "VECTOR|configmap",
+		"task-definition-scope":           "SCOPE",
 		"timeout":                         "DURATION",
 		"values":                          "FILE",
 		"vex-oci-registries":              "PREFIXES",

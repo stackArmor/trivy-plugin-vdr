@@ -507,9 +507,12 @@ func runECS(ctx context.Context, cfg config.Config, logger *log.Logger, stdout i
 		}
 	}()
 
-	options := ecs.Options{Regions: cfg.Regions}
+	options := ecs.Options{
+		Regions:             cfg.Regions,
+		TaskDefinitionScope: ecs.TaskDefinitionScope(cfg.ECSTaskDefinitionScope),
+	}
 	collector := ecs.Collector{Client: client}
-	logger.Info("collecting ECS inventory from regions %v", cfg.Regions)
+	logger.Info("collecting ECS inventory from regions %v (task-definition-scope=%s)", cfg.Regions, cfg.ECSTaskDefinitionScope)
 	inventory, taskDefinitions, err := collector.CollectResources(ctx, options)
 	if err != nil {
 		return err

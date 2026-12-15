@@ -43,6 +43,10 @@ const (
 	CacheCleanupAuto   = "auto"
 	CacheCleanupAlways = "always"
 	CacheCleanupNever  = "never"
+
+	ECSTaskDefinitionScopeInUse  = "in-use"
+	ECSTaskDefinitionScopeLatest = "latest"
+	ECSTaskDefinitionScopeAll    = "all"
 )
 
 var namespacePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
@@ -73,6 +77,7 @@ type Config struct {
 	AllNamespaces                bool
 	IncludeZeroDaemonSets        bool
 	IncludeFunctions             bool
+	ECSTaskDefinitionScope       string
 	Format                       string
 	View                         string
 	Dedupe                       bool
@@ -234,6 +239,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	fs.BoolVar(&cfg.AllNamespaces, "all-namespaces", cfg.AllNamespaces, "scan all namespaces")
 	fs.BoolVar(&cfg.IncludeZeroDaemonSets, "include-zero-daemonsets", cfg.IncludeZeroDaemonSets, "include DaemonSets with zero desired pods")
 	fs.BoolVar(&cfg.IncludeFunctions, "include-functions", cfg.IncludeFunctions, "include Cloud Run functions, which are excluded by default as function-as-a-service workloads outside the audited application boundary")
+	fs.StringVar(&cfg.ECSTaskDefinitionScope, "task-definition-scope", cfg.ECSTaskDefinitionScope, "ECS task definition revisions to scan: in-use (referenced by active services or running tasks), latest (in-use plus latest ACTIVE revision per family), or all (every ACTIVE revision)")
 	fs.StringVar(&cfg.Format, "format", cfg.Format, "output format: json, table, or cyclonedx")
 	fs.StringVar(&cfg.Format, "f", cfg.Format, "alias for --format")
 	fs.StringVar(&cfg.View, "view", cfg.View, "report view: findings or resources")
@@ -348,6 +354,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	helmSpecificFlag := ""
 	k8sSpecificFlag := ""
 	cloudRunSpecificFlag := ""
+	ecsSpecificFlag := ""
 	swarmSpecificFlag := ""
 	ssmTagSet := false
 	swarmConfigNameSet := false
@@ -381,6 +388,8 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 			k8sSpecificFlag = f.Name
 		case "include-functions":
 			cloudRunSpecificFlag = f.Name
+		case "task-definition-scope":
+			ecsSpecificFlag = f.Name
 		case "services-file", "swarm-config", "swarm-config-name", "ssm-manager-tag":
 			swarmSpecificFlag = f.Name
 			if f.Name == "ssm-manager-tag" {
@@ -424,6 +433,7 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	cfg.Format = strings.ToLower(strings.TrimSpace(cfg.Format))
 	cfg.View = strings.ToLower(strings.TrimSpace(cfg.View))
 	cfg.CacheCleanup = strings.ToLower(strings.TrimSpace(cfg.CacheCleanup))
+	cfg.ECSTaskDefinitionScope = strings.ToLower(strings.TrimSpace(cfg.ECSTaskDefinitionScope))
 	cfg.MinSeverity = strings.ToUpper(strings.TrimSpace(cfg.MinSeverity))
 	if source == SourceK8sCompliance {
 		if complianceUnsupportedFlag != "" {
@@ -654,6 +664,12 @@ func ParseWithOutput(args []string, output io.Writer) (Config, error) {
 	if cfg.Source != SourceCloudRun && cloudRunSpecificFlag != "" {
 		return Config{}, fmt.Errorf("--%s is only valid for source cloudrun", cloudRunSpecificFlag)
 	}
+	if cfg.Source != SourceECS && ecsSpecificFlag != "" {
+		return Config{}, fmt.Errorf("--%s is only valid for source ecs", ecsSpecificFlag)
+	}
+	if err := validateECSTaskDefinitionScope(cfg.ECSTaskDefinitionScope); err != nil {
+		return Config{}, err
+	}
 	if cfg.CloudConfig != "" && cfg.Source != SourceECS && cfg.Source != SourceCloudRun && cfg.Source != SourceLambda {
 		return Config{}, errors.New("--cloud-config is only valid for sources ecs, lambda, and cloudrun")
 	}
@@ -697,9 +713,10 @@ func Default() Config {
 		home = "."
 	}
 	return Config{
-		AllNamespaces:         true,
-		IncludeZeroDaemonSets: false,
-		Format:                FormatJSON,
+		AllNamespaces:          true,
+		IncludeZeroDaemonSets:  false,
+		ECSTaskDefinitionScope: ECSTaskDefinitionScopeInUse,
+		Format:                 FormatJSON,
 		View:                  ViewFindings,
 		Dedupe:                true,
 		CacheDir:              filepath.Join(home, ".cache", "trivy", "vdr"),
@@ -752,6 +769,15 @@ func validateCacheCleanup(value string) error {
 	}
 }
 
+func validateECSTaskDefinitionScope(value string) error {
+	switch value {
+	case ECSTaskDefinitionScopeInUse, ECSTaskDefinitionScopeLatest, ECSTaskDefinitionScopeAll:
+		return nil
+	default:
+		return fmt.Errorf("invalid task-definition-scope %q: must be in-use, latest, or all", value)
+	}
+}
+
 func complianceFlagAllowed(name string) bool {
 	switch name {
 	case "namespace", "n",
@@ -795,8 +821,11 @@ func suggestFlagError(err error) error {
 		"regions":            "--region",
 		"projects":           "--project",
 		"outputs":            "--output",
-		"formats":            "--format",
-		"oci-vex-include":    "--oci-vex-included",
+		"formats":               "--format",
+		"oci-vex-include":       "--oci-vex-included",
+		"task-definitions":      "--task-definition-scope",
+		"ecs-task-definitions":  "--task-definition-scope",
+		"task_definition_scope": "--task-definition-scope",
 	}
 	if suggestion, ok := suggestions[name]; ok {
 		return fmt.Errorf("%w (unknown flag --%s); did you mean %s?", err, name, suggestion)
