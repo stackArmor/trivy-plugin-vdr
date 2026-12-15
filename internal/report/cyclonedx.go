@@ -453,12 +453,23 @@ func postureProperties(posture *model.WorkloadPosture) []cdxProperty {
 			props = append(props, cdxProperty{Name: name, Value: strings.Join(v, ",")})
 		}
 	}
+	addBoolPtr := func(name string, v *bool) {
+		if v != nil {
+			props = append(props, cdxProperty{Name: name, Value: strconv.FormatBool(*v)})
+		}
+	}
 	if sc := posture.SecurityContext; sc != nil {
 		addBool("vdr:posture:securityContext:readOnlyRootFilesystem", sc.ReadOnlyRootFilesystem)
 		addBool("vdr:posture:securityContext:runAsNonRoot", sc.RunAsNonRoot)
-		addBool("vdr:posture:securityContext:privileged", sc.Privileged)
-		addBool("vdr:posture:securityContext:allowPrivilegeEscalation", sc.AllowPrivilegeEscalation)
+		addBoolPtr("vdr:posture:securityContext:privileged", sc.Privileged)
+		addBoolPtr("vdr:posture:securityContext:allowPrivilegeEscalation", sc.AllowPrivilegeEscalation)
+		addBoolPtr("vdr:posture:securityContext:hostNetwork", sc.HostNetwork)
+		addBoolPtr("vdr:posture:securityContext:hostPID", sc.HostPID)
+		addBoolPtr("vdr:posture:securityContext:hostIPC", sc.HostIPC)
 		addList("vdr:posture:securityContext:droppedCapabilities", sc.DroppedCapabilities)
+		if sc.AddedCapabilities != nil {
+			addList("vdr:posture:securityContext:addedCapabilities", *sc.AddedCapabilities)
+		}
 		addStr("vdr:posture:securityContext:seccompProfileType", sc.SeccompProfileType)
 	}
 	if wl := posture.Workload; wl != nil {
@@ -479,6 +490,8 @@ func postureProperties(posture *model.WorkloadPosture) []cdxProperty {
 	}
 	if vol := posture.Volumes; vol != nil {
 		addList("vdr:posture:volumes:writableVolumeMounts", vol.WritableVolumeMounts)
+		addBoolPtr("vdr:posture:volumes:hasWritableHostPath", vol.HasWritableHostPath)
+		addList("vdr:posture:volumes:writableHostPathMounts", vol.WritableHostPathMounts)
 	}
 	if np := posture.NetworkPolicy; np != nil {
 		addBool("vdr:posture:networkPolicy:selectedByEgressPolicy", np.SelectedByEgressPolicy)
