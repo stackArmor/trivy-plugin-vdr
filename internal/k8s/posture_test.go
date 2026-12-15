@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -67,14 +68,26 @@ func TestWorkloadPostureFromPodSpecAndNetworkPolicy(t *testing.T) {
 	if !sc.RunAsNonRoot {
 		t.Errorf("RunAsNonRoot = false, want true")
 	}
-	if sc.Privileged {
-		t.Errorf("Privileged = true, want false")
+	if sc.Privileged == nil || *sc.Privileged {
+		t.Errorf("Privileged = %v, want explicit false", sc.Privileged)
 	}
-	if sc.AllowPrivilegeEscalation {
-		t.Errorf("AllowPrivilegeEscalation = true, want false")
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Errorf("AllowPrivilegeEscalation = %v, want explicit false", sc.AllowPrivilegeEscalation)
+	}
+	if sc.HostNetwork == nil || *sc.HostNetwork {
+		t.Errorf("HostNetwork = %v, want explicit false", sc.HostNetwork)
+	}
+	if sc.HostPID == nil || *sc.HostPID {
+		t.Errorf("HostPID = %v, want explicit false", sc.HostPID)
+	}
+	if sc.HostIPC == nil || *sc.HostIPC {
+		t.Errorf("HostIPC = %v, want explicit false", sc.HostIPC)
 	}
 	if !reflect.DeepEqual(sc.DroppedCapabilities, []string{"ALL"}) {
 		t.Errorf("DroppedCapabilities = %#v, want [ALL]", sc.DroppedCapabilities)
+	}
+	if sc.AddedCapabilities == nil || len(*sc.AddedCapabilities) != 0 {
+		t.Errorf("AddedCapabilities = %#v, want explicit empty slice", sc.AddedCapabilities)
 	}
 	if sc.SeccompProfileType != string(corev1.SeccompProfileTypeRuntimeDefault) {
 		t.Errorf("SeccompProfileType = %q, want RuntimeDefault", sc.SeccompProfileType)
@@ -119,6 +132,9 @@ func TestWorkloadPostureFromPodSpecAndNetworkPolicy(t *testing.T) {
 	}
 	if !reflect.DeepEqual(posture.Volumes.WritableVolumeMounts, []string{"/data"}) {
 		t.Errorf("WritableVolumeMounts = %#v, want [/data]", posture.Volumes.WritableVolumeMounts)
+	}
+	if posture.Volumes.HasWritableHostPath == nil || *posture.Volumes.HasWritableHostPath {
+		t.Errorf("HasWritableHostPath = %v, want explicit false", posture.Volumes.HasWritableHostPath)
 	}
 
 	if posture.NetworkPolicy == nil {
@@ -184,6 +200,105 @@ func TestWorkloadPostureAbsentWhenPlain(t *testing.T) {
 		if r.Resource.Name == "plain" && r.Posture != nil {
 			t.Fatalf("expected no posture for plain workload, got %#v", r.Posture)
 		}
+	}
+}
+
+// TestWorkloadPostureExplicitFalseJSONAndHostPath verifies explicit false
+// booleans, empty writableVolumeMounts, addedCapabilities, unset
+// allowPrivilegeEscalation fail-closed behavior, and writable hostPath detection.
+func TestWorkloadPostureExplicitFalseJSONAndHostPath(t *testing.T) {
+	ro := true
+	nonRoot := true
+	noEsc := false
+
+	// 1) Hardened read-only container with zero volumes: must serialize explicit
+	// false booleans, addedCapabilities: [], writableVolumeMounts: [], hasWritableHostPath: false.
+	strict := deployment("prod", "strict", corev1.PodSpec{
+		Containers: []corev1.Container{{
+			Name:  "app",
+			Image: "ghcr.io/acme/strict:1",
+			SecurityContext: &corev1.SecurityContext{
+				ReadOnlyRootFilesystem:   &ro,
+				RunAsNonRoot:             &nonRoot,
+				AllowPrivilegeEscalation: &noEsc,
+				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			},
+		}},
+	})
+
+	// 2) Container with runAsNonRoot=true but allowPrivilegeEscalation omitted:
+	// must NOT emit allowPrivilegeEscalation=false (K8s defaults omitted to true).
+	unsetEsc := deployment("prod", "unset-esc", corev1.PodSpec{
+		HostNetwork: true,
+		Containers: []corev1.Container{{
+			Name:  "app",
+			Image: "ghcr.io/acme/unset:1",
+			SecurityContext: &corev1.SecurityContext{
+				RunAsNonRoot: &nonRoot,
+				Capabilities: &corev1.Capabilities{
+					Drop: []corev1.Capability{"ALL"},
+					Add:  []corev1.Capability{"NET_BIND_SERVICE"},
+				},
+			},
+		}},
+		Volumes: []corev1.Volume{{
+			Name:         "hostvar",
+			VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/log"}},
+		}},
+	})
+	unsetEsc.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{
+		Name:      "hostvar",
+		MountPath: "/host-log",
+	}}
+
+	client := fake.NewSimpleClientset(strict, unsetEsc)
+	inv, err := (&Collector{Client: client}).Collect(context.Background(), Options{AllNamespaces: true})
+	if err != nil {
+		t.Fatalf("Collect() error = %v", err)
+	}
+
+	strictPosture := requirePosture(t, inv, "strict")
+	raw, err := json.Marshal(strictPosture)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	scMap := decoded["securityContext"].(map[string]any)
+	for _, key := range []string{"privileged", "allowPrivilegeEscalation", "hostNetwork", "hostPID", "hostIPC"} {
+		val, ok := scMap[key]
+		if !ok || val != false {
+			t.Errorf("strict securityContext.%s = (%v, ok=%v), want explicit false", key, val, ok)
+		}
+	}
+	if added, ok := scMap["addedCapabilities"].([]any); !ok || len(added) != 0 {
+		t.Errorf("strict securityContext.addedCapabilities = (%#v, ok=%v), want []", scMap["addedCapabilities"], ok)
+	}
+	volMap := decoded["volumes"].(map[string]any)
+	if mounts, ok := volMap["writableVolumeMounts"].([]any); !ok || len(mounts) != 0 {
+		t.Errorf("strict volumes.writableVolumeMounts = (%#v, ok=%v), want []", volMap["writableVolumeMounts"], ok)
+	}
+	if hp, ok := volMap["hasWritableHostPath"]; !ok || hp != false {
+		t.Errorf("strict volumes.hasWritableHostPath = (%v, ok=%v), want explicit false", hp, ok)
+	}
+
+	unsetPosture := requirePosture(t, inv, "unset-esc")
+	if unsetPosture.SecurityContext.AllowPrivilegeEscalation != nil {
+		t.Errorf("unset-esc AllowPrivilegeEscalation = %v, want nil (fail closed)", *unsetPosture.SecurityContext.AllowPrivilegeEscalation)
+	}
+	if unsetPosture.SecurityContext.HostNetwork == nil || !*unsetPosture.SecurityContext.HostNetwork {
+		t.Errorf("unset-esc HostNetwork = %v, want true", unsetPosture.SecurityContext.HostNetwork)
+	}
+	if unsetPosture.SecurityContext.AddedCapabilities == nil || !reflect.DeepEqual(*unsetPosture.SecurityContext.AddedCapabilities, []string{"NET_BIND_SERVICE"}) {
+		t.Errorf("unset-esc AddedCapabilities = %#v, want [NET_BIND_SERVICE]", unsetPosture.SecurityContext.AddedCapabilities)
+	}
+	if unsetPosture.Volumes == nil || unsetPosture.Volumes.HasWritableHostPath == nil || !*unsetPosture.Volumes.HasWritableHostPath {
+		t.Errorf("unset-esc HasWritableHostPath = %#v, want true", unsetPosture.Volumes)
+	}
+	if !reflect.DeepEqual(unsetPosture.Volumes.WritableHostPathMounts, []string{"/host-log"}) {
+		t.Errorf("unset-esc WritableHostPathMounts = %#v, want [/host-log]", unsetPosture.Volumes.WritableHostPathMounts)
 	}
 }
 

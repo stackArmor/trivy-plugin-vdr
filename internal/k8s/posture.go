@@ -20,11 +20,12 @@ const zoneTopologyKey = "topology.kubernetes.io/zone"
 // PodDisruptionBudget) are added later by the namespace collectors. Returns nil
 // when the template yields no facts worth emitting.
 func workloadPosture(spec corev1.PodSpec, replicas *int32) *model.WorkloadPosture {
+	sc := postureSecurityContext(spec)
 	p := &model.WorkloadPosture{
-		SecurityContext: postureSecurityContext(spec),
+		SecurityContext: sc,
 		Workload:        postureWorkload(spec, replicas),
 		Identity:        postureIdentity(spec),
-		Volumes:         postureVolumes(spec),
+		Volumes:         postureVolumes(spec, sc != nil && sc.ReadOnlyRootFilesystem),
 	}
 	if p.SecurityContext == nil && p.Workload == nil && p.Identity == nil && p.Volumes == nil {
 		return nil
@@ -32,11 +33,19 @@ func workloadPosture(spec corev1.PodSpec, replicas *int32) *model.WorkloadPostur
 	return p
 }
 
+func postureBoolPtr(v bool) *bool {
+	return &v
+}
+
 func postureSecurityContext(spec corev1.PodSpec) *model.PostureSecurityContext {
 	sc := &model.PostureSecurityContext{}
+	var anyPrivileged bool
+	var allowPrivEsc *bool
 	if len(spec.Containers) > 0 {
 		allReadOnly := true
 		allNonRoot := true
+		allDisallowPrivEsc := true
+		anyAllowPrivEsc := false
 		for _, c := range spec.Containers {
 			cs := c.SecurityContext
 			if cs == nil || cs.ReadOnlyRootFilesystem == nil || !*cs.ReadOnlyRootFilesystem {
@@ -46,23 +55,65 @@ func postureSecurityContext(spec corev1.PodSpec) *model.PostureSecurityContext {
 				allNonRoot = false
 			}
 			if cs != nil && cs.Privileged != nil && *cs.Privileged {
-				sc.Privileged = true
+				anyPrivileged = true
 			}
-			if cs != nil && cs.AllowPrivilegeEscalation != nil && *cs.AllowPrivilegeEscalation {
-				sc.AllowPrivilegeEscalation = true
+			if cs != nil && cs.AllowPrivilegeEscalation != nil {
+				if *cs.AllowPrivilegeEscalation {
+					anyAllowPrivEsc = true
+					allDisallowPrivEsc = false
+				}
+			} else {
+				// Kubernetes defaults omitted allowPrivilegeEscalation to true.
+				allDisallowPrivEsc = false
 			}
 		}
 		sc.ReadOnlyRootFilesystem = allReadOnly
 		sc.RunAsNonRoot = allNonRoot
+		if anyAllowPrivEsc {
+			allowPrivEsc = postureBoolPtr(true)
+		} else if allDisallowPrivEsc {
+			allowPrivEsc = postureBoolPtr(false)
+		}
 	}
 	sc.DroppedCapabilities = commonDroppedCapabilities(spec.Containers)
+	added := unionAddedCapabilities(spec.Containers)
 	sc.SeccompProfileType = seccompProfileType(spec)
 
-	if !sc.ReadOnlyRootFilesystem && !sc.RunAsNonRoot && !sc.Privileged &&
-		!sc.AllowPrivilegeEscalation && len(sc.DroppedCapabilities) == 0 && sc.SeccompProfileType == "" {
+	hasSignal := sc.ReadOnlyRootFilesystem || sc.RunAsNonRoot || anyPrivileged ||
+		allowPrivEsc != nil || spec.HostNetwork || spec.HostPID || spec.HostIPC ||
+		len(sc.DroppedCapabilities) > 0 || len(added) > 0 || sc.SeccompProfileType != ""
+	if !hasSignal {
 		return nil
 	}
+	if len(spec.Containers) > 0 {
+		sc.Privileged = postureBoolPtr(anyPrivileged)
+		sc.AddedCapabilities = &added
+	}
+	sc.AllowPrivilegeEscalation = allowPrivEsc
+	sc.HostNetwork = postureBoolPtr(spec.HostNetwork)
+	sc.HostPID = postureBoolPtr(spec.HostPID)
+	sc.HostIPC = postureBoolPtr(spec.HostIPC)
 	return sc
+}
+
+// unionAddedCapabilities returns the sorted union of securityContext.capabilities.add
+// across all app containers. Always returns a non-nil slice when containers exist.
+func unionAddedCapabilities(containers []corev1.Container) []string {
+	if len(containers) == 0 {
+		return nil
+	}
+	seen := map[string]struct{}{}
+	for _, c := range containers {
+		if c.SecurityContext != nil && c.SecurityContext.Capabilities != nil {
+			for _, cap := range c.SecurityContext.Capabilities.Add {
+				seen[string(cap)] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return []string{}
+	}
+	return sortedSet(seen)
 }
 
 // containerRunAsNonRoot reports whether a container effectively runs as non-root:
@@ -218,36 +269,50 @@ func containerHasSecretEnv(c corev1.Container) bool {
 	return false
 }
 
-func postureVolumes(spec corev1.PodSpec) *model.PostureVolumes {
-	writable := writableVolumeNames(spec)
-	if len(writable) == 0 {
-		return nil
-	}
+func postureVolumes(spec corev1.PodSpec, includeEmpty bool) *model.PostureVolumes {
+	writable, hostPathVols := writableVolumeNames(spec)
 	paths := map[string]struct{}{}
+	hostPaths := map[string]struct{}{}
 	containers := append(append([]corev1.Container(nil), spec.Containers...), spec.InitContainers...)
 	for _, c := range containers {
 		for _, m := range c.VolumeMounts {
 			if writable[m.Name] && !m.ReadOnly {
 				paths[m.MountPath] = struct{}{}
+				if hostPathVols[m.Name] {
+					hostPaths[m.MountPath] = struct{}{}
+				}
 			}
 		}
 	}
-	if len(paths) == 0 {
+	if len(paths) == 0 && !includeEmpty {
 		return nil
 	}
-	return &model.PostureVolumes{WritableVolumeMounts: sortedSet(paths)}
+	mounts := []string{}
+	if len(paths) > 0 {
+		mounts = sortedSet(paths)
+	}
+	return &model.PostureVolumes{
+		WritableVolumeMounts:   mounts,
+		HasWritableHostPath:    postureBoolPtr(len(hostPaths) > 0),
+		WritableHostPathMounts: sortedSet(hostPaths),
+	}
 }
 
-// writableVolumeNames returns the set of pod volume names backed by writable
-// storage (emptyDir, PVC, generic ephemeral, or hostPath).
-func writableVolumeNames(spec corev1.PodSpec) map[string]bool {
+// writableVolumeNames returns the sets of pod volume names backed by writable
+// storage (emptyDir, PVC, generic ephemeral, or hostPath) and specifically by
+// hostPath volumes.
+func writableVolumeNames(spec corev1.PodSpec) (map[string]bool, map[string]bool) {
 	out := map[string]bool{}
+	hostPaths := map[string]bool{}
 	for _, v := range spec.Volumes {
 		if v.EmptyDir != nil || v.PersistentVolumeClaim != nil || v.Ephemeral != nil || v.HostPath != nil {
 			out[v.Name] = true
 		}
+		if v.HostPath != nil {
+			hostPaths[v.Name] = true
+		}
 	}
-	return out
+	return out, hostPaths
 }
 
 // collectNetworkPolicyPosture reads NetworkPolicies in the namespace and records

@@ -203,16 +203,28 @@ type PostureSecurityContext struct {
 	// RunAsNonRoot is true only when every app container runs as non-root
 	// (container securityContext.runAsNonRoot, else the pod-level value).
 	RunAsNonRoot bool `json:"runAsNonRoot,omitempty"`
-	// Privileged is true when any app container sets
-	// securityContext.privileged=true.
-	Privileged bool `json:"privileged,omitempty"`
+	// Privileged is true when any app container sets securityContext.privileged=true,
+	// false when app containers are present and none set privileged=true (Kubernetes
+	// defaults omitted privileged to false), and nil when unassessed.
+	Privileged *bool `json:"privileged,omitempty"`
 	// AllowPrivilegeEscalation is true when any app container sets
-	// securityContext.allowPrivilegeEscalation=true.
-	AllowPrivilegeEscalation bool `json:"allowPrivilegeEscalation,omitempty"`
+	// securityContext.allowPrivilegeEscalation=true, false only when every app
+	// container explicitly sets allowPrivilegeEscalation=false (Kubernetes defaults
+	// omitted allowPrivilegeEscalation to true), and nil when unset/mixed.
+	AllowPrivilegeEscalation *bool `json:"allowPrivilegeEscalation,omitempty"`
+	// HostNetwork is spec.hostNetwork verbatim when captured from a pod template.
+	HostNetwork *bool `json:"hostNetwork,omitempty"`
+	// HostPID is spec.hostPID verbatim when captured from a pod template.
+	HostPID *bool `json:"hostPID,omitempty"`
+	// HostIPC is spec.hostIPC verbatim when captured from a pod template.
+	HostIPC *bool `json:"hostIPC,omitempty"`
 	// DroppedCapabilities lists the capabilities dropped by every app container
 	// (the intersection of each container's securityContext.capabilities.drop),
 	// sorted.
 	DroppedCapabilities []string `json:"droppedCapabilities,omitempty"`
+	// AddedCapabilities lists the union of capabilities added across app
+	// containers (non-nil empty slice when verified empty, nil when unassessed).
+	AddedCapabilities *[]string `json:"addedCapabilities,omitempty"`
 	// SeccompProfileType is the seccompProfile.type in effect for the workload:
 	// the pod-level value, else the type shared by all app containers.
 	SeccompProfileType string `json:"seccompProfileType,omitempty"`
@@ -252,8 +264,14 @@ type PostureIdentity struct {
 type PostureVolumes struct {
 	// WritableVolumeMounts lists the container mount paths that are mounted
 	// read-write onto a writable-backed volume (emptyDir/PVC/ephemeral/hostPath),
-	// sorted.
-	WritableVolumeMounts []string `json:"writableVolumeMounts,omitempty"`
+	// sorted. Emitted explicitly (including []) whenever PostureVolumes is present.
+	WritableVolumeMounts []string `json:"writableVolumeMounts"`
+	// HasWritableHostPath is true when any container mounts a hostPath volume
+	// read-write, false when verified absent.
+	HasWritableHostPath *bool `json:"hasWritableHostPath,omitempty"`
+	// WritableHostPathMounts lists read-write mount paths backed by hostPath
+	// volumes, sorted.
+	WritableHostPathMounts []string `json:"writableHostPathMounts,omitempty"`
 }
 
 // PostureNetworkPolicy captures raw NetworkPolicy facts for the policies that
