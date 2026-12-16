@@ -83,12 +83,18 @@ const (
 	routeInternal
 )
 
+type standaloneNEGInfo struct {
+	ports          []int32
+	hasInvalidPort bool
+}
+
 type routeAnalysis struct {
 	exposures                []serviceExposure
 	internalCandidates       []serviceExposure
 	serviceNegativeOverrides map[serviceKey]serviceExposure
 	unresolved               map[serviceKey]bool
 	activeBypasses           map[serviceKey]bool
+	standaloneNEGServices    map[serviceKey]standaloneNEGInfo
 }
 
 func (a *routeAnalysis) markUnresolved(key serviceKey) {
@@ -105,6 +111,16 @@ func (a *routeAnalysis) markActiveBypass(key serviceKey) {
 	a.activeBypasses[key] = true
 }
 
+func (a *routeAnalysis) markStandaloneNEG(key serviceKey, info standaloneNEGInfo) {
+	if a.standaloneNEGServices == nil {
+		a.standaloneNEGServices = map[serviceKey]standaloneNEGInfo{}
+	}
+	existing := a.standaloneNEGServices[key]
+	existing.ports = append(existing.ports, info.ports...)
+	existing.hasInvalidPort = existing.hasInvalidPort || info.hasInvalidPort
+	a.standaloneNEGServices[key] = existing
+}
+
 func (a *routeAnalysis) merge(other routeAnalysis) {
 	a.exposures = append(a.exposures, other.exposures...)
 	a.internalCandidates = append(a.internalCandidates, other.internalCandidates...)
@@ -119,6 +135,9 @@ func (a *routeAnalysis) merge(other routeAnalysis) {
 	}
 	for key := range other.activeBypasses {
 		a.markActiveBypass(key)
+	}
+	for key, info := range other.standaloneNEGServices {
+		a.markStandaloneNEG(key, info)
 	}
 }
 
@@ -206,8 +225,20 @@ func AnalyzeWithOptions(inventory *model.Inventory, objects Objects, opts Analyz
 			mergeExposure(workloadExposures, workload.Resource, item.exposure)
 		}
 	}
+	coveredGKEPorts := coveredGKENEGPorts(analysis)
+	uncoveredNEGServices := map[serviceKey]bool{}
+	for key, negInfo := range analysis.standaloneNEGServices {
+		if standaloneNEGHasUncoveredPort(negInfo, coveredGKEPorts[key]) {
+			uncoveredNEGServices[key] = true
+		}
+	}
 	activeBypassWorkloads := map[model.ResourceRef]bool{}
 	for key := range analysis.activeBypasses {
+		for _, workload := range workloadsByService[key] {
+			activeBypassWorkloads[workload.Resource] = true
+		}
+	}
+	for key := range uncoveredNEGServices {
 		for _, workload := range workloadsByService[key] {
 			activeBypassWorkloads[workload.Resource] = true
 		}
@@ -229,6 +260,11 @@ func AnalyzeWithOptions(inventory *model.Inventory, objects Objects, opts Analyz
 	if objects.CollectionComplete && !opts.Declared {
 		unresolvedWorkloads := map[model.ResourceRef]bool{}
 		for key := range analysis.unresolved {
+			for _, workload := range workloadsByService[key] {
+				unresolvedWorkloads[workload.Resource] = true
+			}
+		}
+		for key := range uncoveredNEGServices {
 			for _, workload := range workloadsByService[key] {
 				unresolvedWorkloads[workload.Resource] = true
 			}
@@ -2413,9 +2449,8 @@ func analyzeServiceExposure(services []corev1.Service, declared bool, negativeOv
 			out.serviceNegativeOverrides[key] = overrideEx
 			continue
 		}
-		if serviceHasStandaloneNEG(svc) {
-			out.markUnresolved(key)
-			out.markActiveBypass(key)
+		if negInfo, ok := standaloneNEGPorts(svc); ok {
+			out.markStandaloneNEG(key, negInfo)
 		}
 		switch svc.Spec.Type {
 		case corev1.ServiceTypeLoadBalancer:
@@ -2506,21 +2541,74 @@ func internalLBStatusCorroborates(svc corev1.Service) bool {
 	return hasAddress
 }
 
-// serviceHasStandaloneNEG reports whether a Service declares a GKE standalone
-// NEG with exposed_ports, which can be attached to an external load balancer
-// provisioned outside Kubernetes.
-func serviceHasStandaloneNEG(svc corev1.Service) bool {
+// standaloneNEGPorts extracts the exposed_ports declared in a Service's
+// cloud.google.com/neg annotation. GKE Gateway/Ingress controllers populate
+// exposed_ports automatically for attached backend Services, while standalone
+// NEGs attached to external load balancers outside Kubernetes leave ports
+// uncovered by any in-cluster GKE route.
+func standaloneNEGPorts(svc corev1.Service) (standaloneNEGInfo, bool) {
 	raw := strings.TrimSpace(svc.Annotations["cloud.google.com/neg"])
 	if raw == "" {
-		return false
+		return standaloneNEGInfo{}, false
 	}
 	var parsed struct {
 		ExposedPorts map[string]any `json:"exposed_ports"`
 	}
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return false
+		return standaloneNEGInfo{}, false
 	}
-	return len(parsed.ExposedPorts) > 0
+	if len(parsed.ExposedPorts) == 0 {
+		return standaloneNEGInfo{}, false
+	}
+	var info standaloneNEGInfo
+	for portStr := range parsed.ExposedPorts {
+		portNum, err := strconv.ParseInt(strings.TrimSpace(portStr), 10, 32)
+		if err != nil || portNum <= 0 {
+			info.hasInvalidPort = true
+			continue
+		}
+		info.ports = append(info.ports, int32(portNum))
+	}
+	return info, true
+}
+
+func coveredGKENEGPorts(analysis routeAnalysis) map[serviceKey]map[int32]bool {
+	covered := map[serviceKey]map[int32]bool{}
+	record := func(items []serviceExposure) {
+		for _, item := range items {
+			if item.exposure.Provider != "gke" {
+				continue
+			}
+			if item.exposure.RouteKind != "Ingress" && !isGatewayRouteKind(item.exposure.RouteKind) {
+				continue
+			}
+			key := serviceKey{namespace: item.serviceNamespace, name: item.serviceName}
+			for _, route := range item.exposure.Routes {
+				if route.BackendServicePort <= 0 {
+					continue
+				}
+				if covered[key] == nil {
+					covered[key] = map[int32]bool{}
+				}
+				covered[key][route.BackendServicePort] = true
+			}
+		}
+	}
+	record(analysis.exposures)
+	record(analysis.internalCandidates)
+	return covered
+}
+
+func standaloneNEGHasUncoveredPort(info standaloneNEGInfo, coveredPorts map[int32]bool) bool {
+	if info.hasInvalidPort || len(info.ports) == 0 {
+		return true
+	}
+	for _, port := range info.ports {
+		if !coveredPorts[port] {
+			return true
+		}
+	}
+	return false
 }
 
 // nodePortReachableLabel lets an operator declare whether a NodePort Service is
