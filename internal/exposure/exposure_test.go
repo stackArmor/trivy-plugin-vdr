@@ -1440,6 +1440,9 @@ func TestAnalyzeNodePortUnlabeledIsAdvisoryMentioningLabel(t *testing.T) {
 	if ex.InternetAccessible {
 		t.Errorf("unlabeled NodePort must not be counted internet-reachable")
 	}
+	if ex.AssessmentStatus != "unassessed" {
+		t.Errorf("AssessmentStatus = %q, want unassessed", ex.AssessmentStatus)
+	}
 	if ex.RouteKind != "Service/NodePort" || len(ex.Evidence) == 0 {
 		t.Fatalf("NodePort should be an advisory with evidence; got %+v", ex)
 	}
@@ -1452,8 +1455,8 @@ func TestAnalyzeNodePortLabelTrueIsInternetReachable(t *testing.T) {
 	inv := inventoryWithWorkload("default", "x", map[string]string{"app": "x"}, containerImage("app", "img"))
 	got := Analyze(inv, Objects{Services: []corev1.Service{nodePortService("true")}})
 	ex := got[resourceRef("default", "x", "app", "container", "")]
-	if !ex.InternetAccessible {
-		t.Errorf("NodePort labeled true should be internet-reachable; got %+v", ex)
+	if !ex.InternetAccessible || ex.AssessmentStatus != "assessed" || ex.AssessmentBasis != "attested" {
+		t.Errorf("NodePort labeled true should be internet-reachable assessed/attested; got %+v", ex)
 	}
 }
 
@@ -1461,11 +1464,14 @@ func TestAnalyzeNodePortLabelFalseNotReachable(t *testing.T) {
 	inv := inventoryWithWorkload("default", "x", map[string]string{"app": "x"}, containerImage("app", "img"))
 	got := Analyze(inv, Objects{Services: []corev1.Service{nodePortService("false")}})
 	ex := got[resourceRef("default", "x", "app", "container", "")]
-	if ex.InternetAccessible {
-		t.Errorf("NodePort labeled false must not be internet-reachable; got %+v", ex)
+	if ex.InternetAccessible || ex.AssessmentStatus != "assessed" || ex.AssessmentBasis != "attested" {
+		t.Errorf("NodePort labeled false must be non-reachable assessed/attested; got %+v", ex)
 	}
 	if ex.RouteKind != "Service/NodePort" {
 		t.Errorf("RouteKind = %q, want Service/NodePort", ex.RouteKind)
+	}
+	if !strings.Contains(strings.Join(ex.Evidence, "\n"), "justification:") {
+		t.Errorf("NodePort labeled false should include justification evidence; got %v", ex.Evidence)
 	}
 }
 
