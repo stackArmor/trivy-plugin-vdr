@@ -36,10 +36,10 @@ var exposureResources = []exposureResource{
 	{gvr: schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "udproutes"}, namespaced: true, fallbackVersions: []string{"v1alpha2"}},
 	{gvr: schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1beta1", Resource: "referencegrants"}, namespaced: true, fallbackVersions: []string{"v1", "v1alpha2"}},
 	{gvr: schema.GroupVersionResource{Group: "networking.gke.io", Version: "v1", Resource: "gcpbackendpolicies"}, namespaced: true},
-	{gvr: schema.GroupVersionResource{Group: "cloud.google.com", Version: "v1", Resource: "backendconfigs"}, namespaced: true},
+	{gvr: schema.GroupVersionResource{Group: "cloud.google.com", Version: "v1", Resource: "backendconfigs"}, namespaced: true, fallbackVersions: []string{"v1beta1"}},
 	{gvr: schema.GroupVersionResource{Group: "elbv2.k8s.aws", Version: "v1beta1", Resource: "ingressclassparams"}, namespaced: false},
-	{gvr: schema.GroupVersionResource{Group: "gateway.k8s.aws", Version: "v1beta1", Resource: "loadbalancerconfigurations"}, namespaced: true},
-	{gvr: schema.GroupVersionResource{Group: "gateway.k8s.aws", Version: "v1beta1", Resource: "targetgroupconfigurations"}, namespaced: true},
+	{gvr: schema.GroupVersionResource{Group: "gateway.k8s.aws", Version: "v1", Resource: "loadbalancerconfigurations"}, namespaced: true, fallbackVersions: []string{"v1beta1"}},
+	{gvr: schema.GroupVersionResource{Group: "gateway.k8s.aws", Version: "v1", Resource: "targetgroupconfigurations"}, namespaced: true, fallbackVersions: []string{"v1beta1"}},
 }
 
 func (c *Collector) CollectExposureObjects(ctx context.Context, opts Options) (exposure.Objects, error) {
@@ -449,7 +449,7 @@ func hasAWSALBIngress(ingresses []networkingv1.Ingress, ingressClasses []network
 		}
 	}
 	for _, class := range ingressClasses {
-		if class.Spec.Controller == "ingress.k8s.aws/alb" {
+		if class.Spec.Controller == "ingress.k8s.aws/alb" || class.Spec.Controller == "eks.amazonaws.com/alb" {
 			return true
 		}
 	}

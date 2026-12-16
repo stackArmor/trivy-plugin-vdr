@@ -2086,6 +2086,1223 @@ func targetGroupConfiguration(namespace, name, serviceName, protocol, protocolVe
 	}}
 }
 
+func TestAnalyzeGKEIngressBackendConfigCloudArmorKeepsExposurePublic(t *testing.T) {
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	objects := Objects{
+		Services: []corev1.Service{serviceWithAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/backend-config": `{"default":"web-armor"}`,
+		})},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+		Unstructured: []unstructured.Unstructured{
+			{Object: map[string]any{
+				"apiVersion": "cloud.google.com/v1",
+				"kind":       "BackendConfig",
+				"metadata":   map[string]any{"namespace": "default", "name": "web-armor"},
+				"spec":       map[string]any{"securityPolicy": map[string]any{"name": "prod-armor"}},
+			}},
+		},
+	}
+
+	got := Analyze(inv, objects)
+
+	exposure := got[resourceRef("default", "web", "app", "container", "")]
+	if !exposure.InternetAccessible {
+		t.Fatalf("InternetAccessible = false, want true because Cloud Armor is WAF not auth proxy: %#v", exposure)
+	}
+	if exposure.Protection == nil || exposure.Protection.Enabled {
+		t.Fatalf("Protection = %#v, want non-nil Protection with Enabled=false", exposure.Protection)
+	}
+	if exposure.Protection.SecurityPolicy == nil || exposure.Protection.SecurityPolicy.Type != "cloud-armor" || exposure.Protection.SecurityPolicy.Name != "prod-armor" {
+		t.Fatalf("SecurityPolicy = %#v, want cloud-armor prod-armor", exposure.Protection.SecurityPolicy)
+	}
+	requireEvidence(t, exposure, "GKE BackendConfig default/web-armor attaches Cloud Armor policy prod-armor to Service default/web-svc")
+}
+
+func TestAnalyzeGKEIngressBackendConfigIAPAndCloudArmorCoexist(t *testing.T) {
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	objects := Objects{
+		Services: []corev1.Service{serviceWithAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/backend-config": `{"default":"web-both"}`,
+		})},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+		Unstructured: []unstructured.Unstructured{
+			{Object: map[string]any{
+				"apiVersion": "cloud.google.com/v1",
+				"kind":       "BackendConfig",
+				"metadata":   map[string]any{"namespace": "default", "name": "web-both"},
+				"spec": map[string]any{
+					"iap":            map[string]any{"enabled": true},
+					"securityPolicy": map[string]any{"name": "prod-armor"},
+				},
+			}},
+		},
+	}
+
+	got := Analyze(inv, objects)
+
+	exposure := got[resourceRef("default", "web", "app", "container", "")]
+	if exposure.InternetAccessible {
+		t.Fatalf("InternetAccessible = true, want false when IAP is enabled: %#v", exposure)
+	}
+	if exposure.Protection == nil || !exposure.Protection.Enabled || exposure.Protection.Type != "iap" {
+		t.Fatalf("Protection = %#v, want enabled IAP", exposure.Protection)
+	}
+	if exposure.Protection.SecurityPolicy == nil || exposure.Protection.SecurityPolicy.Name != "prod-armor" {
+		t.Fatalf("SecurityPolicy = %#v, want prod-armor alongside IAP", exposure.Protection.SecurityPolicy)
+	}
+}
+
+func TestAnalyzeAWSALBIngressWAFAnnotations(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/prod-acl/abc-123"
+	inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+
+	objects := Objects{
+		Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+		Ingresses: []networkingv1.Ingress{
+			ingress("default", "alb-waf", "alb", "api-svc", map[string]string{
+				"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+			}),
+		},
+	}
+	got := Analyze(inv, objects)
+	exposure := got[resourceRef("default", "api", "api", "container", "")]
+	if !exposure.InternetAccessible {
+		t.Fatalf("InternetAccessible = false, want true when only WAF is attached: %#v", exposure)
+	}
+	if exposure.Protection == nil || exposure.Protection.Enabled || exposure.Protection.SecurityPolicy == nil {
+		t.Fatalf("Protection = %#v, want SecurityPolicy with Enabled=false", exposure.Protection)
+	}
+	if exposure.Protection.SecurityPolicy.Type != "aws-waf" || exposure.Protection.SecurityPolicy.Name != wafARN {
+		t.Fatalf("SecurityPolicy = %#v, want aws-waf %s", exposure.Protection.SecurityPolicy, wafARN)
+	}
+
+	// Explicit "none" must not be treated as a WAF attachment.
+	objectsNone := Objects{
+		Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+		Ingresses: []networkingv1.Ingress{
+			ingress("default", "alb-no-waf", "alb", "api-svc", map[string]string{
+				"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn": "none",
+			}),
+		},
+	}
+	gotNone := Analyze(inv, objectsNone)
+	if p := gotNone[resourceRef("default", "api", "api", "container", "")].Protection; p != nil {
+		t.Fatalf("Protection = %#v, want nil for wafv2-acl-arn=none", p)
+	}
+}
+
+func TestAnalyzeAWSGatewayLoadBalancerConfigurationWAF(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/gw-acl/xyz-789"
+	inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+	lbc := unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.k8s.aws/v1beta1",
+		"kind":       "LoadBalancerConfiguration",
+		"metadata":   map[string]any{"namespace": "default", "name": "internet-facing-lbc"},
+		"spec": map[string]any{
+			"scheme": "internet-facing",
+			"wafV2":  map[string]any{"webACL": wafARN},
+		},
+	}}
+	objects := Objects{
+		Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+		Unstructured: []unstructured.Unstructured{
+			gatewayWithInfrastructureParametersRef("default", "aws-gw", "aws-alb", "internet-facing-lbc"),
+			httpRoute("default", "aws-route", "aws-gw", "api-svc"),
+			lbc,
+		},
+	}
+	got := Analyze(inv, objects)
+	exposure := got[resourceRef("default", "api", "api", "container", "")]
+	if !exposure.InternetAccessible {
+		t.Fatalf("InternetAccessible = false, want true: %#v", exposure)
+	}
+	if exposure.Protection == nil || exposure.Protection.SecurityPolicy == nil || exposure.Protection.SecurityPolicy.Name != wafARN {
+		t.Fatalf("Protection = %#v, want aws-waf %s", exposure.Protection, wafARN)
+	}
+}
+
+func TestMergeExposureFailsClosedWhenAnyPublicRouteLacksWAF(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/prod-acl/abc-123"
+	inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+	wafIng := ingress("default", "a-waf-ing", "alb", "api-svc", map[string]string{
+		"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+		"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+	})
+	bareIng := ingress("default", "z-bare-ing", "alb", "api-svc", map[string]string{
+		"alb.ingress.kubernetes.io/scheme": "internet-facing",
+	})
+	for name, ingresses := range map[string][]networkingv1.Ingress{
+		"waf_then_bare": {wafIng, bareIng},
+		"bare_then_waf": {bareIng, wafIng},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := Analyze(inv, Objects{
+				Services:  []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses: ingresses,
+			})
+			exposure := got[resourceRef("default", "api", "api", "container", "")]
+			if !exposure.InternetAccessible {
+				t.Fatalf("InternetAccessible = false, want true")
+			}
+			if exposure.Protection != nil && exposure.Protection.SecurityPolicy != nil {
+				t.Fatalf("SecurityPolicy = %#v, want nil when a second public route lacks WAF", exposure.Protection.SecurityPolicy)
+			}
+		})
+	}
+}
+
+func TestAnalyzeAWSALBAuthAndWAFCoexistenceAndServiceOverrides(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/prod-acl/abc-123"
+	cases := []struct {
+		name              string
+		ingressAnns       map[string]string
+		serviceAnns       map[string]string
+		wantAccessible    bool
+		wantAuthEnabled   bool
+		wantAuthType      string
+		wantSecurityName  string
+	}{
+		{
+			name: "oidc authenticate with WAF",
+			ingressAnns: map[string]string{
+				"alb.ingress.kubernetes.io/scheme":                          "internet-facing",
+				"alb.ingress.kubernetes.io/auth-type":                       "oidc",
+				"alb.ingress.kubernetes.io/auth-on-unauthenticated-request": "authenticate",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn":                   wafARN,
+			},
+			wantAccessible:   false,
+			wantAuthEnabled:  true,
+			wantAuthType:     "oidc",
+			wantSecurityName: wafARN,
+		},
+		{
+			name: "cognito deny with WAF",
+			ingressAnns: map[string]string{
+				"alb.ingress.kubernetes.io/scheme":                          "internet-facing",
+				"alb.ingress.kubernetes.io/auth-type":                       "cognito",
+				"alb.ingress.kubernetes.io/auth-on-unauthenticated-request": "deny",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn":                   wafARN,
+			},
+			wantAccessible:   false,
+			wantAuthEnabled:  true,
+			wantAuthType:     "cognito",
+			wantSecurityName: wafARN,
+		},
+		{
+			name: "oidc allow unauthenticated with WAF stays public",
+			ingressAnns: map[string]string{
+				"alb.ingress.kubernetes.io/scheme":                          "internet-facing",
+				"alb.ingress.kubernetes.io/auth-type":                       "oidc",
+				"alb.ingress.kubernetes.io/auth-on-unauthenticated-request": "allow",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn":                   wafARN,
+			},
+			wantAccessible:   true,
+			wantAuthEnabled:  false,
+			wantSecurityName: wafARN,
+		},
+		{
+			name: "service auth-type=none overrides ingress oidc while keeping ingress WAF",
+			ingressAnns: map[string]string{
+				"alb.ingress.kubernetes.io/scheme":                          "internet-facing",
+				"alb.ingress.kubernetes.io/auth-type":                       "oidc",
+				"alb.ingress.kubernetes.io/auth-on-unauthenticated-request": "authenticate",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn":                   wafARN,
+			},
+			serviceAnns: map[string]string{
+				"alb.ingress.kubernetes.io/auth-type": "none",
+			},
+			wantAccessible:   true,
+			wantAuthEnabled:  false,
+			wantSecurityName: wafARN,
+		},
+		{
+			name: "service auth-on-unauthenticated-request=allow overrides ingress authenticate",
+			ingressAnns: map[string]string{
+				"alb.ingress.kubernetes.io/scheme":                          "internet-facing",
+				"alb.ingress.kubernetes.io/auth-type":                       "oidc",
+				"alb.ingress.kubernetes.io/auth-on-unauthenticated-request": "authenticate",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn":                   wafARN,
+			},
+			serviceAnns: map[string]string{
+				"alb.ingress.kubernetes.io/auth-on-unauthenticated-request": "allow",
+			},
+			wantAccessible:   true,
+			wantAuthEnabled:  false,
+			wantSecurityName: wafARN,
+		},
+		{
+			name: "service-level auth-type=oidc protects service even when ingress omits auth",
+			ingressAnns: map[string]string{
+				"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+			},
+			serviceAnns: map[string]string{
+				"alb.ingress.kubernetes.io/auth-type": "oidc",
+			},
+			wantAccessible:   false,
+			wantAuthEnabled:  true,
+			wantAuthType:     "oidc",
+			wantSecurityName: wafARN,
+		},
+		{
+			name: "service-level WAF annotation is ignored",
+			ingressAnns: map[string]string{
+				"alb.ingress.kubernetes.io/scheme": "internet-facing",
+			},
+			serviceAnns: map[string]string{
+				"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+			},
+			wantAccessible:   true,
+			wantAuthEnabled:  false,
+			wantSecurityName: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+			got := Analyze(inv, Objects{
+				Services:  []corev1.Service{serviceWithAnnotations("default", "api-svc", map[string]string{"app": "api"}, tc.serviceAnns)},
+				Ingresses: []networkingv1.Ingress{ingress("default", "alb-ing", "alb", "api-svc", tc.ingressAnns)},
+			})
+			ex := got[resourceRef("default", "api", "api", "container", "")]
+			if ex.InternetAccessible != tc.wantAccessible {
+				t.Fatalf("InternetAccessible = %v, want %v: %#v", ex.InternetAccessible, tc.wantAccessible, ex)
+			}
+			gotEnabled := ex.Protection != nil && ex.Protection.Enabled
+			if gotEnabled != tc.wantAuthEnabled {
+				t.Fatalf("Protection.Enabled = %v, want %v: %#v", gotEnabled, tc.wantAuthEnabled, ex.Protection)
+			}
+			if tc.wantAuthEnabled && ex.Protection.Type != tc.wantAuthType {
+				t.Fatalf("Protection.Type = %q, want %q", ex.Protection.Type, tc.wantAuthType)
+			}
+			gotWAF := ""
+			if ex.Protection != nil && ex.Protection.SecurityPolicy != nil {
+				gotWAF = ex.Protection.SecurityPolicy.Name
+			}
+			if gotWAF != tc.wantSecurityName {
+				t.Fatalf("SecurityPolicy.Name = %q, want %q: %#v", gotWAF, tc.wantSecurityName, ex.Protection)
+			}
+		})
+	}
+
+	t.Run("multi-service ingress scopes service auth-type to target service only", func(t *testing.T) {
+		inv := &model.Inventory{
+			Resources: []model.ResourceInventory{
+				{
+					Resource: model.ResourceRef{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "default", Name: "pub"},
+					Labels:   map[string]string{"app": "pub"},
+					Images:   []model.ContainerImage{containerImage("pub", "pub:v1")},
+				},
+				{
+					Resource: model.ResourceRef{APIVersion: "apps/v1", Kind: "Deployment", Namespace: "default", Name: "admin"},
+					Labels:   map[string]string{"app": "admin"},
+					Images:   []model.ContainerImage{containerImage("admin", "admin:v1")},
+				},
+			},
+		}
+		ing := networkingv1.Ingress{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "default",
+				Name:      "multi-svc-alb",
+				Annotations: map[string]string{
+					"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+					"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+				},
+			},
+			Spec: networkingv1.IngressSpec{
+				IngressClassName: strPtr("alb"),
+				Rules: []networkingv1.IngressRule{{
+					IngressRuleValue: networkingv1.IngressRuleValue{
+						HTTP: &networkingv1.HTTPIngressRuleValue{
+							Paths: []networkingv1.HTTPIngressPath{
+								{Path: "/pub", Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{Name: "pub-svc", Port: networkingv1.ServiceBackendPort{Number: 80}}}},
+								{Path: "/admin", Backend: networkingv1.IngressBackend{Service: &networkingv1.IngressServiceBackend{Name: "admin-svc", Port: networkingv1.ServiceBackendPort{Number: 80}}}},
+							},
+						},
+					},
+				}},
+			},
+		}
+		ing.Status.LoadBalancer.Ingress = []networkingv1.IngressLoadBalancerIngress{{IP: "203.0.113.10"}}
+		got := Analyze(inv, Objects{
+			Services: []corev1.Service{
+				service("default", "pub-svc", map[string]string{"app": "pub"}),
+				serviceWithAnnotations("default", "admin-svc", map[string]string{"app": "admin"}, map[string]string{
+					"alb.ingress.kubernetes.io/auth-type": "oidc",
+				}),
+			},
+			Ingresses: []networkingv1.Ingress{ing},
+		})
+		pubEx := got[resourceRef("default", "pub", "pub", "container", "")]
+		if !pubEx.InternetAccessible || pubEx.Protection == nil || pubEx.Protection.Enabled || pubEx.Protection.SecurityPolicy == nil {
+			t.Fatalf("pub exposure = %#v, want public with WAF and Enabled=false", pubEx)
+		}
+		adminEx := got[resourceRef("default", "admin", "admin", "container", "")]
+		if adminEx.InternetAccessible || adminEx.Protection == nil || !adminEx.Protection.Enabled || adminEx.Protection.SecurityPolicy == nil {
+			t.Fatalf("admin exposure = %#v, want protected with OIDC and WAF", adminEx)
+		}
+	})
+}
+
+func TestAnalyzeAlternateWAFFieldsIngressClassParamsAndClassOverrides(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/prod-acl/abc-123"
+	cases := []struct {
+		name             string
+		objects          Objects
+		wantAccessible   bool
+		wantProvider     string
+		wantClassBasis   string
+		wantAuthEnabled  bool
+		wantSecurityName string
+	}{
+		{
+			name: "alb.ingress.kubernetes.io/waf-acl-id",
+			objects: Objects{
+				Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses: []networkingv1.Ingress{ingress("default", "alb-ing", "alb", "api-svc", map[string]string{
+					"alb.ingress.kubernetes.io/scheme":     "internet-facing",
+					"alb.ingress.kubernetes.io/waf-acl-id": "legacy-waf-id",
+				})},
+			},
+			wantAccessible:   true,
+			wantProvider:     "aws",
+			wantClassBasis:   "observed",
+			wantSecurityName: "legacy-waf-id",
+		},
+		{
+			name: "alb.ingress.kubernetes.io/wafv2-acl-name",
+			objects: Objects{
+				Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses: []networkingv1.Ingress{ingress("default", "alb-ing", "alb", "api-svc", map[string]string{
+					"alb.ingress.kubernetes.io/scheme":         "internet-facing",
+					"alb.ingress.kubernetes.io/wafv2-acl-name": "prod-acl-name",
+				})},
+			},
+			wantAccessible:   true,
+			wantProvider:     "aws",
+			wantClassBasis:   "observed",
+			wantSecurityName: "prod-acl-name",
+		},
+		{
+			name: "alb.ingress.kubernetes.io/web-acl-id",
+			objects: Objects{
+				Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses: []networkingv1.Ingress{ingress("default", "alb-ing", "alb", "api-svc", map[string]string{
+					"alb.ingress.kubernetes.io/scheme":     "internet-facing",
+					"alb.ingress.kubernetes.io/web-acl-id": "web-acl-legacy",
+				})},
+			},
+			wantAccessible:   true,
+			wantProvider:     "aws",
+			wantClassBasis:   "observed",
+			wantSecurityName: "web-acl-legacy",
+		},
+		{
+			name: "wafv2-acl-arn=none short-circuits and ignores waf-acl-id",
+			objects: Objects{
+				Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses: []networkingv1.Ingress{ingress("default", "alb-ing", "alb", "api-svc", map[string]string{
+					"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+					"alb.ingress.kubernetes.io/wafv2-acl-arn": "NONE",
+					"alb.ingress.kubernetes.io/waf-acl-id":    "stale-waf-id",
+				})},
+			},
+			wantAccessible: true,
+			wantProvider:   "aws",
+			wantClassBasis: "observed",
+		},
+		{
+			name: "IngressClassParams wafv2AclArn overrides Ingress annotation on custom ALB IngressClass",
+			objects: Objects{
+				Services:       []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				IngressClasses: []networkingv1.IngressClass{ingressClass("secure-alb", "ingress.k8s.aws/alb", "secure-params")},
+				Ingresses: []networkingv1.Ingress{ingress("default", "alb-ing", "secure-alb", "api-svc", map[string]string{
+					"alb.ingress.kubernetes.io/wafv2-acl-arn": "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/ing-acl/111",
+				})},
+				Unstructured: []unstructured.Unstructured{
+					unstructuredWithGroup("elbv2.k8s.aws/v1beta1", "IngressClassParams", "", "secure-params", map[string]any{
+						"scheme":      "internet-facing",
+						"wafv2AclArn": wafARN,
+					}),
+				},
+			},
+			wantAccessible:   true,
+			wantProvider:     "aws",
+			wantClassBasis:   "observed",
+			wantSecurityName: wafARN,
+		},
+		{
+			name: "IngressClassParams wafv2AclName=none suppresses Ingress WAF annotation",
+			objects: Objects{
+				Services:       []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				IngressClasses: []networkingv1.IngressClass{ingressClass("secure-alb", "eks.amazonaws.com/alb", "none-params")},
+				Ingresses: []networkingv1.Ingress{ingress("default", "alb-ing", "secure-alb", "api-svc", map[string]string{
+					"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+					"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+				})},
+				Unstructured: []unstructured.Unstructured{
+					unstructuredWithGroup("elbv2.k8s.aws/v1beta1", "IngressClassParams", "", "none-params", map[string]any{
+						"scheme":       "internet-facing",
+						"wafv2AclName": "none",
+					}),
+				},
+			},
+			wantAccessible: true,
+			wantProvider:   "aws",
+			wantClassBasis: "observed",
+		},
+		{
+			name: "positive ConfigMap override preserves aws provider and OIDC/WAF",
+			objects: Objects{
+				Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				IngressClasses: []networkingv1.IngressClass{
+					{ObjectMeta: metav1.ObjectMeta{Name: "custom-alb"}, Spec: networkingv1.IngressClassSpec{Controller: "ingress.k8s.aws/alb"}},
+				},
+				Ingresses: []networkingv1.Ingress{ingress("default", "alb-ing", "custom-alb", "api-svc", map[string]string{
+					"alb.ingress.kubernetes.io/auth-type":     "oidc",
+					"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+				})},
+				InternetAccessibleIngressClasses: []string{"custom-alb"},
+			},
+			wantAccessible:   false,
+			wantProvider:     "aws",
+			wantClassBasis:   "attested",
+			wantAuthEnabled:  true,
+			wantSecurityName: wafARN,
+		},
+		{
+			name: "positive ConfigMap override preserves gke provider and BackendConfig IAP/Armor",
+			objects: Objects{
+				Services: []corev1.Service{serviceWithAnnotations("default", "api-svc", map[string]string{"app": "api"}, map[string]string{
+					"cloud.google.com/backend-config": `{"default":"web-armor"}`,
+				})},
+				IngressClasses: []networkingv1.IngressClass{
+					{ObjectMeta: metav1.ObjectMeta{Name: "custom-gce"}, Spec: networkingv1.IngressClassSpec{Controller: "k8s.io/ingress-gce"}},
+				},
+				Ingresses: []networkingv1.Ingress{ingress("default", "gke-ing", "custom-gce", "api-svc", nil)},
+				Unstructured: []unstructured.Unstructured{
+					{Object: map[string]any{
+						"apiVersion": "cloud.google.com/v1",
+						"kind":       "BackendConfig",
+						"metadata":   map[string]any{"namespace": "default", "name": "web-armor"},
+						"spec": map[string]any{
+							"iap":            map[string]any{"enabled": true},
+							"securityPolicy": map[string]any{"name": "prod-armor"},
+						},
+					}},
+				},
+				InternetAccessibleIngressClasses: []string{"custom-gce"},
+			},
+			wantAccessible:   false,
+			wantProvider:     "gke",
+			wantClassBasis:   "attested",
+			wantAuthEnabled:  true,
+			wantSecurityName: "prod-armor",
+		},
+		{
+			name: "built-in public gce class stays observed when listed in internetAccessibleIngressClasses",
+			objects: Objects{
+				Services:                         []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses:                        []networkingv1.Ingress{ingress("default", "gce-ing", "gce", "api-svc", nil)},
+				InternetAccessibleIngressClasses: []string{"gce"},
+			},
+			wantAccessible: true,
+			wantProvider:   "gke",
+			wantClassBasis: "observed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+			got := Analyze(inv, tc.objects)
+			ex := got[resourceRef("default", "api", "api", "container", "")]
+			if ex.InternetAccessible != tc.wantAccessible {
+				t.Fatalf("InternetAccessible = %v, want %v: %#v", ex.InternetAccessible, tc.wantAccessible, ex)
+			}
+			if ex.Provider != tc.wantProvider {
+				t.Fatalf("Provider = %q, want %q", ex.Provider, tc.wantProvider)
+			}
+			classProvider, _, classBasis, _ := classifyIngress(
+				tc.objects.Ingresses[0],
+				indexIngressClasses(tc.objects.IngressClasses),
+				indexIngressClassParams(tc.objects.Unstructured),
+				stringSet(tc.objects.InternetAccessibleIngressClasses),
+				stringSet(tc.objects.NotInternetAccessibleIngressClasses),
+			)
+			if classProvider != tc.wantProvider || classBasis != tc.wantClassBasis {
+				t.Fatalf("classifyIngress() = (%q, %q), want (%q, %q)", classProvider, classBasis, tc.wantProvider, tc.wantClassBasis)
+			}
+			gotEnabled := ex.Protection != nil && ex.Protection.Enabled
+			if gotEnabled != tc.wantAuthEnabled {
+				t.Fatalf("Protection.Enabled = %v, want %v: %#v", gotEnabled, tc.wantAuthEnabled, ex.Protection)
+			}
+			gotPolicy := ""
+			if ex.Protection != nil && ex.Protection.SecurityPolicy != nil {
+				gotPolicy = ex.Protection.SecurityPolicy.Name
+			}
+			if gotPolicy != tc.wantSecurityName {
+				t.Fatalf("SecurityPolicy.Name = %q, want %q: %#v", gotPolicy, tc.wantSecurityName, ex.Protection)
+			}
+		})
+	}
+
+	t.Run("non-AWS controller on IngressClass alb is rejected", func(t *testing.T) {
+		inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+		got := Analyze(inv, Objects{
+			Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+			IngressClasses: []networkingv1.IngressClass{
+				{ObjectMeta: metav1.ObjectMeta{Name: "alb"}, Spec: networkingv1.IngressClassSpec{Controller: "k8s.io/ingress-nginx"}},
+			},
+			Ingresses: []networkingv1.Ingress{ingress("default", "fake-alb", "alb", "api-svc", map[string]string{
+				"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+			})},
+		})
+		if len(got) != 0 {
+			t.Fatalf("expected non-AWS controller owning class alb to be rejected, got %#v", got)
+		}
+	})
+
+	t.Run("awsLoadBalancerConfigWAF field and disablement variants", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			spec     map[string]any
+			wantName string
+		}{
+			{
+				name:     "wafV2.enabled=false suppresses webACL",
+				spec:     map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"enabled": false, "webACL": wafARN}},
+				wantName: "",
+			},
+			{
+				name:     "wafV2.webACL=none short-circuits top-level wafv2ACLArn",
+				spec:     map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"webACL": "none"}, "wafv2ACLArn": wafARN},
+				wantName: "",
+			},
+			{
+				name:     "wafV2.aclArn",
+				spec:     map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"aclArn": "acl-arn-1"}},
+				wantName: "acl-arn-1",
+			},
+			{
+				name:     "wafv2.webACLArn",
+				spec:     map[string]any{"scheme": "internet-facing", "wafv2": map[string]any{"webACLArn": "web-acl-arn-1"}},
+				wantName: "web-acl-arn-1",
+			},
+			{
+				name:     "wafV2.aclName",
+				spec:     map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"aclName": "acl-name-1"}},
+				wantName: "acl-name-1",
+			},
+			{
+				name:     "top-level wafv2ACLArn",
+				spec:     map[string]any{"scheme": "internet-facing", "wafv2ACLArn": "top-acl-arn"},
+				wantName: "top-acl-arn",
+			},
+			{
+				name:     "top-level wafv2ACLName",
+				spec:     map[string]any{"scheme": "internet-facing", "wafv2ACLName": "top-acl-name"},
+				wantName: "top-acl-name",
+			},
+			{
+				name:     "top-level wafv2ACLArn=none short-circuits wafv2ACLName",
+				spec:     map[string]any{"scheme": "internet-facing", "wafv2ACLArn": "none", "wafv2ACLName": "top-acl-name"},
+				wantName: "",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				lbc := unstructuredWithGroup("gateway.k8s.aws/v1", "LoadBalancerConfiguration", "default", "lbc", tc.spec)
+				got := awsLoadBalancerConfigWAF(lbc)
+				gotName := ""
+				if got != nil {
+					gotName = got.Name
+				}
+				if gotName != tc.wantName {
+					t.Fatalf("awsLoadBalancerConfigWAF() = %q, want %q", gotName, tc.wantName)
+				}
+			})
+		}
+	})
+}
+
+func TestAnalyzeAWSGatewayMultipleLBCsAndRouteKinds(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/gw-acl/xyz-789"
+	inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+	makeLBC := func(name string, spec map[string]any) unstructured.Unstructured {
+		return unstructuredWithGroup("gateway.k8s.aws/v1", "LoadBalancerConfiguration", "default", name, spec)
+	}
+
+	t.Run("unbound name-match LBC does not fabricate WAF", func(t *testing.T) {
+		got := Analyze(inv, Objects{
+			Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+			Unstructured: []unstructured.Unstructured{
+				gateway("default", "aws-gw", "aws-alb"),
+				httpRoute("default", "aws-route", "aws-gw", "api-svc"),
+				makeLBC("aws-gw", map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"webACL": wafARN}}),
+			},
+		})
+		ex := got[resourceRef("default", "api", "api", "container", "")]
+		if !ex.InternetAccessible || ex.Protection != nil {
+			t.Fatalf("expected public exposure without fabricated WAF, got %#v", ex)
+		}
+	})
+
+	t.Run("explicit parametersRef WAF beats name-match heuristic in both object orders", func(t *testing.T) {
+		gw := gatewayWithInfrastructureParametersRef("default", "aws-gw", "aws-alb", "waf-lbc")
+		hr := httpRoute("default", "aws-route", "aws-gw", "api-svc")
+		nameMatch := makeLBC("aws-gw", map[string]any{"scheme": "internet-facing"})
+		paramWAF := makeLBC("waf-lbc", map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"webACL": wafARN}})
+		for name, lbcs := range map[string][]unstructured.Unstructured{
+			"name_match_first": {nameMatch, paramWAF},
+			"param_waf_first":  {paramWAF, nameMatch},
+		} {
+			t.Run(name, func(t *testing.T) {
+				objs := Objects{
+					Services:     []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+					Unstructured: append([]unstructured.Unstructured{gw, hr}, lbcs...),
+				}
+				ex := Analyze(inv, objs)[resourceRef("default", "api", "api", "container", "")]
+				if !ex.InternetAccessible || ex.Protection == nil || ex.Protection.SecurityPolicy == nil || ex.Protection.SecurityPolicy.Name != wafARN {
+					t.Fatalf("expected explicit parametersRef WAF %s, got %#v", wafARN, ex)
+				}
+			})
+		}
+	})
+
+	t.Run("conflicting explicit LBCs fail closed on WAF in both orders", func(t *testing.T) {
+		gw := gatewayWithInfrastructureParametersRef("default", "aws-gw", "aws-alb", "param-lbc")
+		hr := httpRoute("default", "aws-route", "aws-gw", "api-svc")
+		internalTarget := makeLBC("target-internal", map[string]any{
+			"scheme":    "internal",
+			"targetRef": map[string]any{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "aws-gw"},
+		})
+		publicParam := makeLBC("param-lbc", map[string]any{
+			"scheme": "internet-facing",
+			"wafV2":  map[string]any{"webACL": wafARN},
+		})
+		publicTarget := makeLBC("target-public", map[string]any{
+			"scheme":    "internet-facing",
+			"targetRef": map[string]any{"group": "gateway.networking.k8s.io", "kind": "Gateway", "name": "aws-gw"},
+			"wafV2":     map[string]any{"webACL": wafARN},
+		})
+		schemelessParam := makeLBC("param-lbc", map[string]any{})
+
+		for name, objs := range map[string][]unstructured.Unstructured{
+			"internal_target_and_public_waf_param":  {gw, hr, internalTarget, publicParam},
+			"public_waf_target_and_schemeless_param": {gw, hr, publicTarget, schemelessParam},
+		} {
+			t.Run(name, func(t *testing.T) {
+				ex := Analyze(inv, Objects{
+					Services:     []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+					Unstructured: objs,
+				})[resourceRef("default", "api", "api", "container", "")]
+				if !ex.InternetAccessible {
+					t.Fatalf("expected public exposure, got %#v", ex)
+				}
+				if ex.Protection != nil && ex.Protection.SecurityPolicy != nil {
+					t.Fatalf("expected fail-closed WAF strip, got %#v", ex.Protection)
+				}
+			})
+		}
+	})
+
+	t.Run("scheme-less parametersRef LBC applies WAF on ConfigMap-public GatewayClass", func(t *testing.T) {
+		got := Analyze(inv, Objects{
+			Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+			Unstructured: []unstructured.Unstructured{
+				gatewayWithInfrastructureParametersRef("default", "aws-gw", "custom-aws-alb", "schemeless-waf"),
+				httpRoute("default", "aws-route", "aws-gw", "api-svc"),
+				makeLBC("schemeless-waf", map[string]any{"wafV2": map[string]any{"webACL": wafARN}}),
+			},
+			InternetAccessibleGatewayClasses: []string{"custom-aws-alb"},
+		})
+		ex := got[resourceRef("default", "api", "api", "container", "")]
+		if !ex.InternetAccessible || ex.Provider != "aws" || ex.Protection == nil || ex.Protection.SecurityPolicy == nil || ex.Protection.SecurityPolicy.Name != wafARN {
+			t.Fatalf("expected public aws exposure with WAF %s, got %#v", wafARN, ex)
+		}
+	})
+
+	t.Run("L4/passthrough routes and aws-nlb do not receive L7 WAF or IAP", func(t *testing.T) {
+		for _, kind := range []string{"TCPRoute", "TLSRoute", "UDPRoute"} {
+			t.Run("aws_"+kind, func(t *testing.T) {
+				got := Analyze(inv, Objects{
+					Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+					Unstructured: []unstructured.Unstructured{
+						gatewayWithInfrastructureParametersRef("default", "aws-gw", "aws-alb", "waf-lbc"),
+						route(kind, "default", "l4-route", "aws-gw", "api-svc"),
+						makeLBC("waf-lbc", map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"webACL": wafARN}}),
+					},
+				})
+				ex := got[resourceRef("default", "api", "api", "container", "")]
+				if !ex.InternetAccessible || ex.Protection != nil {
+					t.Fatalf("%s should remain public without L7 WAF: %#v", kind, ex)
+				}
+			})
+			t.Run("gke_"+kind, func(t *testing.T) {
+				got := Analyze(inv, Objects{
+					Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+					Unstructured: []unstructured.Unstructured{
+						gateway("default", "gke-gw", "gke-l7-global-external-managed"),
+						route(kind, "default", "l4-route", "gke-gw", "api-svc"),
+						gcpBackendPolicyIAP("default", "iap-bp", "api-svc", true),
+					},
+				})
+				ex := got[resourceRef("default", "api", "api", "container", "")]
+				if !ex.InternetAccessible || ex.Protection != nil {
+					t.Fatalf("GKE %s should not receive L7 IAP GCPBackendPolicy: %#v", kind, ex)
+				}
+			})
+		}
+
+		t.Run("aws-nlb Gateway excludes AWS WAF even on HTTPRoute", func(t *testing.T) {
+			got := Analyze(inv, Objects{
+				Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Unstructured: []unstructured.Unstructured{
+					gatewayWithInfrastructureParametersRef("default", "nlb-gw", "aws-nlb", "waf-lbc"),
+					httpRoute("default", "http-route", "nlb-gw", "api-svc"),
+					makeLBC("waf-lbc", map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"webACL": wafARN}}),
+				},
+			})
+			ex := got[resourceRef("default", "api", "api", "container", "")]
+			if !ex.InternetAccessible || ex.Protection != nil {
+				t.Fatalf("aws-nlb Gateway should not attach L7 AWS WAF: %#v", ex)
+			}
+		})
+
+		t.Run("GRPCRoute on aws-alb Gateway attaches AWS WAF", func(t *testing.T) {
+			got := Analyze(inv, Objects{
+				Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Unstructured: []unstructured.Unstructured{
+					gatewayWithInfrastructureParametersRef("default", "aws-gw", "aws-alb", "waf-lbc"),
+					route("GRPCRoute", "default", "grpc-route", "aws-gw", "api-svc"),
+					makeLBC("waf-lbc", map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"webACL": wafARN}}),
+				},
+			})
+			ex := got[resourceRef("default", "api", "api", "container", "")]
+			if !ex.InternetAccessible || ex.Protection == nil || ex.Protection.SecurityPolicy == nil || ex.Protection.SecurityPolicy.Name != wafARN {
+				t.Fatalf("GRPCRoute should attach L7 AWS WAF: %#v", ex)
+			}
+		})
+
+		t.Run("HTTPRoute + TLSRoute on WAF Gateway fails closed in both orders", func(t *testing.T) {
+			gw := gatewayWithInfrastructureParametersRef("default", "aws-gw", "aws-alb", "waf-lbc")
+			lbc := makeLBC("waf-lbc", map[string]any{"scheme": "internet-facing", "wafV2": map[string]any{"webACL": wafARN}})
+			hr := httpRoute("default", "http-route", "aws-gw", "api-svc")
+			tr := route("TLSRoute", "default", "tls-route", "aws-gw", "api-svc")
+			for name, routes := range map[string][]unstructured.Unstructured{
+				"http_then_tls": {gw, lbc, hr, tr},
+				"tls_then_http": {gw, lbc, tr, hr},
+			} {
+				t.Run(name, func(t *testing.T) {
+					ex := Analyze(inv, Objects{
+						Services:     []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+						Unstructured: routes,
+					})[resourceRef("default", "api", "api", "container", "")]
+					if !ex.InternetAccessible || (ex.Protection != nil && ex.Protection.SecurityPolicy != nil) {
+						t.Fatalf("mixed HTTPRoute+TLSRoute must fail closed without SecurityPolicy: %#v", ex)
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestMergeExposureMatrixInitContainersBypassesAndDeepCopy(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/prod-acl/abc-123"
+	inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+	appRef := resourceRef("default", "api", "api", "container", "")
+
+	t.Run("cross-family Ingress WAF + Gateway no WAF fails closed in both orders", func(t *testing.T) {
+		wafIng := ingress("default", "alb-waf", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+			"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+		})
+		gw := gateway("default", "gke-gw", "gke-l7-global-external-managed")
+		hr := httpRoute("default", "gke-route", "gke-gw", "api-svc")
+
+		for name, objs := range map[string]Objects{
+			"ingress_and_gateway": {
+				Services:     []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses:    []networkingv1.Ingress{wafIng},
+				Unstructured: []unstructured.Unstructured{gw, hr},
+			},
+			"gateway_and_second_ingress": {
+				Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses: []networkingv1.Ingress{
+					ingress("default", "gce-bare", "gce", "api-svc", nil),
+					wafIng,
+				},
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				ex := Analyze(inv, objs)[appRef]
+				if !ex.InternetAccessible || (ex.Protection != nil && ex.Protection.SecurityPolicy != nil) {
+					t.Fatalf("expected public exposure with stripped SecurityPolicy, got %#v", ex)
+				}
+			})
+		}
+	})
+
+	t.Run("Ingress WAF + public LoadBalancer Service fails closed in both mergeExposure orders", func(t *testing.T) {
+		wafEx := model.Exposure{
+			InternetAccessible: true,
+			RouteKind:          "Ingress",
+			RouteName:          "waf-ing",
+			Routes:             []model.RouteMetadata{{Kind: "Ingress", Name: "waf-ing"}},
+			Protection: &model.AccessProtection{
+				Provider:       "aws",
+				SecurityPolicy: &model.SecurityPolicy{Type: "aws-waf", Name: wafARN, Provider: "aws"},
+			},
+		}
+		lbEx := model.Exposure{
+			InternetAccessible: true,
+			RouteKind:          "Service/LoadBalancer",
+			RouteName:          "api-lb",
+			Routes:             []model.RouteMetadata{{Kind: "Service/LoadBalancer", Name: "api-lb"}},
+		}
+		for name, pair := range map[string][2]model.Exposure{
+			"waf_then_lb": {wafEx, lbEx},
+			"lb_then_waf": {lbEx, wafEx},
+		} {
+			t.Run(name, func(t *testing.T) {
+				res := map[model.ResourceRef]model.Exposure{}
+				mergeExposure(res, appRef, pair[0])
+				mergeExposure(res, appRef, pair[1])
+				ex := res[appRef]
+				if !ex.InternetAccessible || (ex.Protection != nil && ex.Protection.SecurityPolicy != nil) {
+					t.Fatalf("expected stripped SecurityPolicy, got %#v", ex)
+				}
+			})
+		}
+	})
+
+	t.Run("Ingress WAF + NodePort Service (unlabeled keeps WAF, labeled true strips WAF in both orders)", func(t *testing.T) {
+		wafIng := ingress("default", "alb-waf", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+			"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+		})
+		for _, npVal := range []string{"", "true"} {
+			svc := service("default", "api-svc", map[string]string{"app": "api"})
+			svc.Spec.Type = corev1.ServiceTypeNodePort
+			svc.Spec.Ports = []corev1.ServicePort{{Port: 80, NodePort: 30080}}
+			if npVal != "" {
+				svc.Labels = map[string]string{nodePortReachableLabel: npVal}
+			}
+			ex := Analyze(inv, Objects{Services: []corev1.Service{svc}, Ingresses: []networkingv1.Ingress{wafIng}})[appRef]
+			if !ex.InternetAccessible {
+				t.Fatalf("expected public exposure, got %#v", ex)
+			}
+			hasWAF := ex.Protection != nil && ex.Protection.SecurityPolicy != nil
+			wantWAF := npVal == ""
+			if hasWAF != wantWAF {
+				t.Fatalf("npVal=%q: hasWAF=%v, want %v (%#v)", npVal, hasWAF, wantWAF, ex.Protection)
+			}
+		}
+	})
+
+	t.Run("two public routes both carrying WAF preserve SecurityPolicy", func(t *testing.T) {
+		wafIng1 := ingress("default", "alb-waf-1", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+			"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+		})
+		wafIng2 := ingress("default", "alb-waf-2", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+			"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+		})
+		ex := Analyze(inv, Objects{
+			Services:  []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+			Ingresses: []networkingv1.Ingress{wafIng1, wafIng2},
+		})[appRef]
+		if !ex.InternetAccessible || ex.Protection == nil || ex.Protection.SecurityPolicy == nil || ex.Protection.SecurityPolicy.Name != wafARN {
+			t.Fatalf("expected preserved SecurityPolicy %s, got %#v", wafARN, ex)
+		}
+	})
+
+	t.Run("two auth-protected routes with partial WAF strip SecurityPolicy in both orders", func(t *testing.T) {
+		authWAF := ingress("default", "a-auth-waf", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+			"alb.ingress.kubernetes.io/auth-type":     "oidc",
+			"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+		})
+		authBare := ingress("default", "z-auth-bare", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":    "internet-facing",
+			"alb.ingress.kubernetes.io/auth-type": "oidc",
+		})
+		for name, ings := range map[string][]networkingv1.Ingress{
+			"waf_then_bare": {authWAF, authBare},
+			"bare_then_waf": {authBare, authWAF},
+		} {
+			t.Run(name, func(t *testing.T) {
+				ex := Analyze(inv, Objects{
+					Services:  []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+					Ingresses: ings,
+				})[appRef]
+				if ex.InternetAccessible {
+					t.Fatalf("InternetAccessible = true, want false")
+				}
+				if ex.Protection == nil || !ex.Protection.Enabled {
+					t.Fatalf("Protection.Enabled = false, want true: %#v", ex.Protection)
+				}
+				if ex.Protection.SecurityPolicy != nil {
+					t.Fatalf("SecurityPolicy = %#v, want nil when second auth route lacks WAF", ex.Protection.SecurityPolicy)
+				}
+				if len(ex.Routes) != 2 {
+					t.Fatalf("Routes len = %d, want 2", len(ex.Routes))
+				}
+			})
+		}
+	})
+
+	t.Run("auth-protected route prefers over NodePort advisory regardless of order", func(t *testing.T) {
+		authEx := model.Exposure{
+			InternetAccessible: false,
+			RouteKind:          "Ingress",
+			RouteName:          "auth-ing",
+			Protection:         &model.AccessProtection{Type: "oidc", Enabled: true, Provider: "aws"},
+		}
+		npEx := model.Exposure{
+			InternetAccessible: false,
+			RouteKind:          "Service/NodePort",
+			RouteName:          "np-svc",
+		}
+		for name, pair := range map[string][2]model.Exposure{
+			"auth_then_np": {authEx, npEx},
+			"np_then_auth": {npEx, authEx},
+		} {
+			t.Run(name, func(t *testing.T) {
+				res := map[model.ResourceRef]model.Exposure{}
+				mergeExposure(res, appRef, pair[0])
+				mergeExposure(res, appRef, pair[1])
+				ex := res[appRef]
+				if ex.InternetAccessible || ex.Protection == nil || !ex.Protection.Enabled {
+					t.Fatalf("expected Enabled auth protection, got %#v", ex)
+				}
+			})
+		}
+	})
+
+	t.Run("initContainer order-independence and non-sidecar SecurityPolicy clearing", func(t *testing.T) {
+		initInv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"},
+			containerImage("app", "api:v1"),
+			initContainerImage("init", "init:v1", ""),
+			initContainerImage("sidecar", "sidecar:v1", "Always"),
+		)
+		initRef := resourceRef("default", "api", "init", "initContainer", "")
+		sidecarRef := resourceRef("default", "api", "sidecar", "initContainer", "Always")
+
+		wafIng := ingress("default", "alb-waf", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+			"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+		})
+		bareIng := ingress("default", "alb-bare", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme": "internet-facing",
+		})
+		for name, ings := range map[string][]networkingv1.Ingress{
+			"waf_only":      {wafIng},
+			"waf_then_bare": {wafIng, bareIng},
+			"bare_then_waf": {bareIng, wafIng},
+		} {
+			t.Run(name, func(t *testing.T) {
+				got := Analyze(initInv, Objects{
+					Services:  []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+					Ingresses: ings,
+				})
+				initEx := got[initRef]
+				if initEx.InternetAccessible || initEx.Protection != nil {
+					t.Fatalf("non-sidecar initContainer must have InternetAccessible=false and Protection=nil, got %#v", initEx)
+				}
+				sidecarEx := got[sidecarRef]
+				wantSidecarWAF := name == "waf_only"
+				gotSidecarWAF := sidecarEx.Protection != nil && sidecarEx.Protection.SecurityPolicy != nil
+				if !sidecarEx.InternetAccessible || gotSidecarWAF != wantSidecarWAF {
+					t.Fatalf("sidecar initContainer = %#v, want InternetAccessible=true, WAF=%v", sidecarEx, wantSidecarWAF)
+				}
+			})
+		}
+
+		t.Run("auth-proxy route + bare public LB strips auth from non-sidecar initContainer", func(t *testing.T) {
+			authIng := ingress("default", "alb-auth", "alb", "api-svc", map[string]string{
+				"alb.ingress.kubernetes.io/scheme":    "internet-facing",
+				"alb.ingress.kubernetes.io/auth-type": "oidc",
+			})
+			lbSvc := service("default", "api-svc", map[string]string{"app": "api"})
+			lbSvc.Spec.Type = corev1.ServiceTypeLoadBalancer
+			lbSvc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: "203.0.113.10"}}
+			got := Analyze(initInv, Objects{
+				Services:  []corev1.Service{lbSvc},
+				Ingresses: []networkingv1.Ingress{authIng},
+			})
+			initEx := got[initRef]
+			if initEx.InternetAccessible || initEx.Protection != nil {
+				t.Fatalf("non-sidecar initContainer must not retain auth Protection when workload has bare public LB: %#v", initEx)
+			}
+		})
+	})
+
+	t.Run("Declared mode preserves WAF SecurityPolicy and marks basis declared", func(t *testing.T) {
+		unprov := ingress("default", "alb-waf", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+			"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+		})
+		unprov.Status.LoadBalancer.Ingress = nil
+		got := AnalyzeWithOptions(inv, Objects{
+			Services:  []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+			Ingresses: []networkingv1.Ingress{unprov},
+		}, AnalyzeOptions{Declared: true})
+		ex := got[appRef]
+		if !ex.InternetAccessible || ex.AssessmentBasis != "declared" || ex.Protection == nil || ex.Protection.SecurityPolicy == nil || ex.Protection.SecurityPolicy.Name != wafARN {
+			t.Fatalf("unexpected declared WAF exposure: %#v", ex)
+		}
+	})
+
+	t.Run("GKE BackendConfig port-name precedence fails closed against plain BackendConfig", func(t *testing.T) {
+		got := Analyze(inv, Objects{
+			Services: []corev1.Service{
+				serviceWithPortsAndAnnotations("default", "api-svc", map[string]string{"app": "api"}, map[string]string{
+					"cloud.google.com/backend-config": `{"ports":{"http":"plain-bc","80":"protected-bc"}}`,
+				}, servicePort("http", 80)),
+			},
+			Ingresses: []networkingv1.Ingress{ingress("default", "gce-ing", "gce", "api-svc", nil)},
+			Unstructured: []unstructured.Unstructured{
+				{Object: map[string]any{
+					"apiVersion": "cloud.google.com/v1",
+					"kind":       "BackendConfig",
+					"metadata":   map[string]any{"namespace": "default", "name": "plain-bc"},
+					"spec":       map[string]any{"timeoutSec": int64(30)},
+				}},
+				{Object: map[string]any{
+					"apiVersion": "cloud.google.com/v1",
+					"kind":       "BackendConfig",
+					"metadata":   map[string]any{"namespace": "default", "name": "protected-bc"},
+					"spec": map[string]any{
+						"iap":            map[string]any{"enabled": true},
+						"securityPolicy": map[string]any{"name": "prod-armor"},
+					},
+				}},
+			},
+		})
+		ex := got[appRef]
+		if !ex.InternetAccessible || ex.Protection != nil {
+			t.Fatalf("ports[http]=plain-bc must override ports[80]=protected-bc: %#v", ex)
+		}
+	})
+
+	t.Run("active bypass paths strip SecurityPolicy while unprovisioned Ingress keeps it", func(t *testing.T) {
+		wafIng := ingress("default", "alb-waf", "alb", "api-svc", map[string]string{
+			"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+			"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+		})
+		for _, tc := range []struct {
+			name        string
+			direct      bool
+			nodesPriv   bool
+			extraSvc    func(*corev1.Service)
+			extraIng    *networkingv1.Ingress
+			wantWAF     bool
+		}{
+			{
+				name:     "Service ExternalIPs strips WAF",
+				extraSvc: func(s *corev1.Service) { s.Spec.ExternalIPs = []string{"203.0.113.99"} },
+				wantWAF:  false,
+			},
+			{
+				name:     "GKE standalone NEG exposed_ports strips WAF",
+				extraSvc: func(s *corev1.Service) { s.Annotations = map[string]string{"cloud.google.com/neg": `{"exposed_ports":{"80":{"name":"neg"}}}`} },
+				wantWAF:  false,
+			},
+			{
+				name:     "provisioned unknown-class Ingress strips WAF",
+				extraIng: func() *networkingv1.Ingress { i := ingress("default", "nginx-ing", "nginx", "api-svc", nil); return &i }(),
+				wantWAF:  false,
+			},
+			{
+				name:     "unprovisioned unknown-class Ingress keeps WAF",
+				extraIng: func() *networkingv1.Ingress { i := ingress("default", "pending-nginx", "nginx", "api-svc", nil); i.Status.LoadBalancer.Ingress = nil; return &i }(),
+				wantWAF:  true,
+			},
+			{
+				name:      "DirectNodeAccess on non-private nodes strips WAF",
+				direct:    true,
+				nodesPriv: false,
+				wantWAF:   false,
+			},
+			{
+				name:      "DirectNodeAccess on private nodes keeps WAF",
+				direct:    true,
+				nodesPriv: true,
+				wantWAF:   true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				testInv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+				testInv.Resources[0].DirectNodeAccess = tc.direct
+				svc := service("default", "api-svc", map[string]string{"app": "api"})
+				if tc.extraSvc != nil {
+					tc.extraSvc(&svc)
+				}
+				ings := []networkingv1.Ingress{wafIng}
+				if tc.extraIng != nil {
+					ings = append(ings, *tc.extraIng)
+				}
+				ex := Analyze(testInv, Objects{
+					NodesPrivate: tc.nodesPriv,
+					Services:     []corev1.Service{svc},
+					Ingresses:    ings,
+				})[appRef]
+				gotWAF := ex.Protection != nil && ex.Protection.SecurityPolicy != nil
+				if gotWAF != tc.wantWAF {
+					t.Fatalf("gotWAF=%v, want %v (%#v)", gotWAF, tc.wantWAF, ex)
+				}
+			})
+		}
+	})
+
+	t.Run("mergeExposure and cloneExposure deep-copy isolation", func(t *testing.T) {
+		orig := model.Exposure{
+			InternetAccessible: true,
+			Evidence:           []string{"ev-1"},
+			Protection: &model.AccessProtection{
+				Provider:       "aws",
+				SecurityPolicy: &model.SecurityPolicy{Type: "aws-waf", Name: wafARN, Provider: "aws"},
+			},
+			Routes: []model.RouteMetadata{{
+				Kind:      "HTTPRoute",
+				Name:      "r1",
+				Hostnames: []string{"a.example.com"},
+				Paths:     []model.RoutePath{{Type: "PathPrefix", Value: "/v1"}},
+				Headers:   []model.RouteHeader{{Type: "Exact", Name: "X-Env", Value: "prod"}},
+				Rewrites:  []model.RouteRewrite{{HostnameReplace: "b.example.com"}},
+				ALPN:      []string{"h2"},
+			}},
+		}
+		res := map[model.ResourceRef]model.Exposure{}
+		mergeExposure(res, appRef, orig)
+		cloned := cloneExposure(orig)
+
+		orig.Evidence[0] = "mutated-ev"
+		orig.Protection.SecurityPolicy.Name = "mutated-waf"
+		orig.Routes[0].Hostnames[0] = "mutated.example.com"
+		orig.Routes[0].Paths[0].Value = "/mutated"
+		orig.Routes[0].Headers[0].Value = "mutated"
+		orig.Routes[0].Rewrites[0].HostnameReplace = "mutated"
+		orig.Routes[0].ALPN[0] = "http/1.1"
+
+		for _, ex := range []model.Exposure{res[appRef], cloned} {
+			if ex.Evidence[0] != "ev-1" || ex.Protection.SecurityPolicy.Name != wafARN {
+				t.Fatalf("top-level slices/pointers aliased: %#v", ex)
+			}
+			r := ex.Routes[0]
+			if r.Hostnames[0] != "a.example.com" || r.Paths[0].Value != "/v1" || r.Headers[0].Value != "prod" || r.Rewrites[0].HostnameReplace != "b.example.com" || r.ALPN[0] != "h2" {
+				t.Fatalf("RouteMetadata slices aliased: %#v", r)
+			}
+		}
+	})
+}
+
 func requireEvidence(t *testing.T, exposure model.Exposure, want string) {
 	t.Helper()
 	for _, got := range exposure.Evidence {

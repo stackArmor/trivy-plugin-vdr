@@ -724,6 +724,114 @@ func TestCollectExposureObjectsFallsBackToServedGatewayRouteVersion(t *testing.T
 	}
 }
 
+func TestCollectExposureObjectsFallsBackForAWSGatewayAndBackendConfigVersions(t *testing.T) {
+	lbcV1 := schema.GroupVersionResource{Group: "gateway.k8s.aws", Version: "v1", Resource: "loadbalancerconfigurations"}
+	lbcBeta := schema.GroupVersionResource{Group: "gateway.k8s.aws", Version: "v1beta1", Resource: "loadbalancerconfigurations"}
+	tgcV1 := schema.GroupVersionResource{Group: "gateway.k8s.aws", Version: "v1", Resource: "targetgroupconfigurations"}
+	tgcBeta := schema.GroupVersionResource{Group: "gateway.k8s.aws", Version: "v1beta1", Resource: "targetgroupconfigurations"}
+	bcV1 := schema.GroupVersionResource{Group: "cloud.google.com", Version: "v1", Resource: "backendconfigs"}
+	bcBeta := schema.GroupVersionResource{Group: "cloud.google.com", Version: "v1beta1", Resource: "backendconfigs"}
+
+	for _, tc := range []struct {
+		name           string
+		awsVersion     string
+		bcVersion      string
+		wantLBCVersion string
+		wantTGCVersion string
+		wantBCVersion  string
+	}{
+		{
+			name:           "GA v1 for AWS Gateway CRDs and v1beta1 fallback for BackendConfig",
+			awsVersion:     "v1",
+			bcVersion:      "v1beta1",
+			wantLBCVersion: "gateway.k8s.aws/v1",
+			wantTGCVersion: "gateway.k8s.aws/v1",
+			wantBCVersion:  "cloud.google.com/v1beta1",
+		},
+		{
+			name:           "v1beta1 fallback for AWS Gateway CRDs and GA v1 for BackendConfig",
+			awsVersion:     "v1beta1",
+			bcVersion:      "v1",
+			wantLBCVersion: "gateway.k8s.aws/v1beta1",
+			wantTGCVersion: "gateway.k8s.aws/v1beta1",
+			wantBCVersion:  "cloud.google.com/v1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listKinds := exposureListKinds()
+			dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds)
+			dynamicClient.PrependReactor("list", "loadbalancerconfigurations", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				if action.GetResource().Version != tc.awsVersion {
+					return true, nil, apierrors.NewNotFound(action.GetResource().GroupResource(), "")
+				}
+				return false, nil, nil
+			})
+			dynamicClient.PrependReactor("list", "targetgroupconfigurations", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				if action.GetResource().Version != tc.awsVersion {
+					return true, nil, apierrors.NewNotFound(action.GetResource().GroupResource(), "")
+				}
+				return false, nil, nil
+			})
+			dynamicClient.PrependReactor("list", "backendconfigs", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				if action.GetResource().Version != tc.bcVersion {
+					return true, nil, apierrors.NewNotFound(action.GetResource().GroupResource(), "")
+				}
+				return false, nil, nil
+			})
+
+			lbcGVR, lbcAPI := lbcV1, "gateway.k8s.aws/v1"
+			tgcGVR, tgcAPI := tgcV1, "gateway.k8s.aws/v1"
+			if tc.awsVersion == "v1beta1" {
+				lbcGVR, lbcAPI = lbcBeta, "gateway.k8s.aws/v1beta1"
+				tgcGVR, tgcAPI = tgcBeta, "gateway.k8s.aws/v1beta1"
+			}
+			bcGVR, bcAPI := bcV1, "cloud.google.com/v1"
+			if tc.bcVersion == "v1beta1" {
+				bcGVR, bcAPI = bcBeta, "cloud.google.com/v1beta1"
+			}
+
+			for _, item := range []struct {
+				gvr        schema.GroupVersionResource
+				apiVersion string
+				kind       string
+				name       string
+			}{
+				{lbcGVR, lbcAPI, "LoadBalancerConfiguration", "gw-lbc"},
+				{tgcGVR, tgcAPI, "TargetGroupConfiguration", "svc-tgc"},
+				{bcGVR, bcAPI, "BackendConfig", "web-bc"},
+			} {
+				if _, err := dynamicClient.Resource(item.gvr).Namespace("default").Create(
+					context.Background(),
+					unstructuredExposureObject(item.apiVersion, item.kind, "default", item.name),
+					metav1.CreateOptions{},
+				); err != nil {
+					t.Fatalf("create %s fixture: %v", item.kind, err)
+				}
+			}
+
+			objects, warnings, err := (&Collector{Client: fake.NewSimpleClientset(), Dynamic: dynamicClient}).CollectExposureObjectsWithWarnings(
+				context.Background(),
+				Options{Namespaces: []string{"default"}},
+			)
+			if err != nil {
+				t.Fatalf("CollectExposureObjectsWithWarnings() error = %v", err)
+			}
+			if len(warnings) != 0 {
+				t.Fatalf("warnings = %v, want none", warnings)
+			}
+			gotVersions := map[string]string{}
+			for _, obj := range objects.Unstructured {
+				gotVersions[obj.GetKind()] = obj.GetAPIVersion()
+			}
+			if gotVersions["LoadBalancerConfiguration"] != tc.wantLBCVersion ||
+				gotVersions["TargetGroupConfiguration"] != tc.wantTGCVersion ||
+				gotVersions["BackendConfig"] != tc.wantBCVersion {
+				t.Fatalf("collected versions = %#v, want LBC=%q TGC=%q BC=%q", gotVersions, tc.wantLBCVersion, tc.wantTGCVersion, tc.wantBCVersion)
+			}
+		})
+	}
+}
+
 func TestCollectExposureObjectsIgnoresForbiddenRoutesNoGatewayAccepts(t *testing.T) {
 	type listener map[string]any
 	for _, tc := range []struct {
@@ -1225,6 +1333,8 @@ func resourceListKind(resource string) string {
 		return "IngressClassParamsList"
 	case "loadbalancerconfigurations":
 		return "LoadBalancerConfigurationList"
+	case "targetgroupconfigurations":
+		return "TargetGroupConfigurationList"
 	default:
 		return "UnstructuredList"
 	}
