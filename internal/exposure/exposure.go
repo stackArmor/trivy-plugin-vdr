@@ -123,6 +123,7 @@ type awsGatewayLBInfo struct {
 	reachability routeReachability
 	explicit     bool
 	evidence     string
+	wafPolicy    *model.SecurityPolicy
 }
 
 type routeProtocolInfo struct {
@@ -447,15 +448,19 @@ func analyzeIngresses(
 				}
 				if provider == "gke" {
 					if protection, ok := backendConfigProtection(services[key], serviceRef, backendConfigs); ok {
-						exposure.InternetAccessible = false
+						if protection.protection.Enabled {
+							exposure.InternetAccessible = false
+						}
 						exposure.Protection = copyProtection(protection.protection)
 						exposure.Evidence = append(exposure.Evidence, protection.evidence)
 					}
 				}
 				if provider == "aws" {
 					if protection, ok := awsALBProtection(ingress); ok {
-						exposure.InternetAccessible = false
-						exposure.Protection = &protection.protection
+						if protection.protection.Enabled {
+							exposure.InternetAccessible = false
+						}
+						exposure.Protection = copyProtection(protection.protection)
 						exposure.Evidence = append(exposure.Evidence, protection.evidence)
 					}
 				}
@@ -671,24 +676,53 @@ func indexIngressClassParams(objects []unstructured.Unstructured) map[string]str
 }
 
 func awsALBProtection(ingress networkingv1.Ingress) (protectionInfo, bool) {
-	authType := strings.ToLower(ingress.Annotations["alb.ingress.kubernetes.io/auth-type"])
-	if authType != "oidc" && authType != "cognito" {
-		return protectionInfo{}, false
+	protection := model.AccessProtection{Provider: "aws"}
+	var evidenceParts []string
+
+	authType := strings.ToLower(strings.TrimSpace(ingress.Annotations["alb.ingress.kubernetes.io/auth-type"]))
+	if authType == "oidc" || authType == "cognito" {
+		unauthenticatedAction := strings.ToLower(strings.TrimSpace(ingress.Annotations["alb.ingress.kubernetes.io/auth-on-unauthenticated-request"]))
+		if unauthenticatedAction == "" || unauthenticatedAction == "authenticate" || unauthenticatedAction == "deny" {
+			authEvidence := fmt.Sprintf("AWS ALB Ingress %s/%s uses %s authentication", ingress.Namespace, ingress.Name, authType)
+			protection.Type = authType
+			protection.Enabled = true
+			protection.Evidence = authEvidence
+			evidenceParts = append(evidenceParts, authEvidence)
+		}
 	}
-	unauthenticatedAction := strings.ToLower(ingress.Annotations["alb.ingress.kubernetes.io/auth-on-unauthenticated-request"])
-	if unauthenticatedAction != "" && unauthenticatedAction != "authenticate" && unauthenticatedAction != "deny" {
-		return protectionInfo{}, false
-	}
-	evidence := fmt.Sprintf("AWS ALB Ingress %s/%s uses %s authentication", ingress.Namespace, ingress.Name, authType)
-	return protectionInfo{
-		protection: model.AccessProtection{
-			Type:     authType,
-			Enabled:  true,
+
+	wafRef := awsIngressWAFRef(ingress.Annotations)
+	if wafRef != "" {
+		wafEvidence := fmt.Sprintf("AWS ALB Ingress %s/%s attaches AWS WAF %s", ingress.Namespace, ingress.Name, wafRef)
+		protection.SecurityPolicy = &model.SecurityPolicy{
+			Type:     "aws-waf",
+			Name:     wafRef,
 			Provider: "aws",
-			Evidence: evidence,
-		},
-		evidence: evidence,
+			Evidence: wafEvidence,
+		}
+		evidenceParts = append(evidenceParts, wafEvidence)
+	}
+
+	if !protection.Enabled && protection.SecurityPolicy == nil {
+		return protectionInfo{}, false
+	}
+	return protectionInfo{
+		protection: protection,
+		evidence:   strings.Join(evidenceParts, "; "),
 	}, true
+}
+
+func awsIngressWAFRef(annotations map[string]string) string {
+	for _, key := range []string{
+		"alb.ingress.kubernetes.io/wafv2-acl-arn",
+		"alb.ingress.kubernetes.io/waf-acl-id",
+	} {
+		val := strings.TrimSpace(annotations[key])
+		if val != "" && !strings.EqualFold(val, "none") {
+			return val
+		}
+	}
+	return ""
 }
 
 func indexBackendConfigs(objects []unstructured.Unstructured) map[serviceKey]protectionInfo {
@@ -698,13 +732,33 @@ func indexBackendConfigs(objects []unstructured.Unstructured) map[serviceKey]pro
 			continue
 		}
 		enabled, _, _ := unstructured.NestedBool(object.Object, "spec", "iap", "enabled")
-		if !enabled {
+		policyName, _, _ := unstructured.NestedString(object.Object, "spec", "securityPolicy", "name")
+		policyName = strings.TrimSpace(policyName)
+		if !enabled && policyName == "" {
 			continue
 		}
-		evidence := fmt.Sprintf("GKE BackendConfig %s/%s enables IAP", object.GetNamespace(), object.GetName())
+		protection := model.AccessProtection{Provider: "gke"}
+		var evidenceParts []string
+		if enabled {
+			iapEvidence := fmt.Sprintf("GKE BackendConfig %s/%s enables IAP", object.GetNamespace(), object.GetName())
+			protection.Type = "iap"
+			protection.Enabled = true
+			protection.Evidence = iapEvidence
+			evidenceParts = append(evidenceParts, iapEvidence)
+		}
+		if policyName != "" {
+			armorEvidence := fmt.Sprintf("GKE BackendConfig %s/%s attaches Cloud Armor policy %s", object.GetNamespace(), object.GetName(), policyName)
+			protection.SecurityPolicy = &model.SecurityPolicy{
+				Type:     "cloud-armor",
+				Name:     policyName,
+				Provider: "gke",
+				Evidence: armorEvidence,
+			}
+			evidenceParts = append(evidenceParts, armorEvidence)
+		}
 		configs[serviceKey{namespace: object.GetNamespace(), name: object.GetName()}] = protectionInfo{
-			protection: model.AccessProtection{Type: "iap", Enabled: true, Provider: "gke", Evidence: evidence},
-			evidence:   evidence,
+			protection: protection,
+			evidence:   strings.Join(evidenceParts, "; "),
 		}
 	}
 	return configs
@@ -713,14 +767,26 @@ func indexBackendConfigs(objects []unstructured.Unstructured) map[serviceKey]pro
 func backendConfigProtection(service corev1.Service, ref ingressServiceRef, configs map[serviceKey]protectionInfo) (protectionInfo, bool) {
 	for _, configName := range backendConfigForServicePort(service, ref) {
 		configKey := serviceKey{namespace: service.Namespace, name: configName}
-		protection, ok := configs[configKey]
+		raw, ok := configs[configKey]
 		if !ok {
 			continue
 		}
-		evidence := fmt.Sprintf("GKE BackendConfig %s/%s enables IAP for Service %s/%s", service.Namespace, configName, service.Namespace, service.Name)
-		protection.protection.Evidence = evidence
-		protection.evidence = evidence
-		return protection, true
+		copied := copyProtection(raw.protection)
+		var evidenceParts []string
+		if copied.Enabled {
+			iapEvidence := fmt.Sprintf("GKE BackendConfig %s/%s enables IAP for Service %s/%s", service.Namespace, configName, service.Namespace, service.Name)
+			copied.Evidence = iapEvidence
+			evidenceParts = append(evidenceParts, iapEvidence)
+		}
+		if copied.SecurityPolicy != nil {
+			armorEvidence := fmt.Sprintf("GKE BackendConfig %s/%s attaches Cloud Armor policy %s to Service %s/%s", service.Namespace, configName, copied.SecurityPolicy.Name, service.Namespace, service.Name)
+			copied.SecurityPolicy.Evidence = armorEvidence
+			evidenceParts = append(evidenceParts, armorEvidence)
+		}
+		return protectionInfo{
+			protection: *copied,
+			evidence:   strings.Join(evidenceParts, "; "),
+		}, true
 	}
 	return protectionInfo{}, false
 }
@@ -957,6 +1023,18 @@ func analyzeGatewayRoutes(
 						exposure.Evidence = append(exposure.Evidence, protection.evidence)
 					}
 				}
+				if provider == "aws" {
+					if awsLB, hasAWS := awsGatewayLBs[gatewayKey]; hasAWS && awsLB.wafPolicy != nil {
+						sp := *awsLB.wafPolicy
+						exposure.Protection = copyProtection(model.AccessProtection{
+							Provider:       "aws",
+							SecurityPolicy: &sp,
+						})
+						if sp.Evidence != "" {
+							exposure.Evidence = append(exposure.Evidence, sp.Evidence)
+						}
+					}
+				}
 				out.exposures = append(out.exposures, serviceExposure{serviceNamespace: key.namespace, serviceName: key.name, exposure: exposure})
 			}
 		}
@@ -1035,12 +1113,58 @@ func classifyGatewayClass(className string) (string, routeReachability) {
 	}
 }
 
+func awsLoadBalancerConfigWAF(object unstructured.Unstructured) *model.SecurityPolicy {
+	for _, nestedKey := range []string{"wafV2", "wafv2"} {
+		wafMap, ok, _ := unstructured.NestedMap(object.Object, "spec", nestedKey)
+		if !ok || wafMap == nil {
+			continue
+		}
+		if enabled, hasEnabled := wafMap["enabled"].(bool); hasEnabled && !enabled {
+			return nil
+		}
+		for _, field := range []string{"webACL", "aclArn", "webACLArn", "aclName"} {
+			if raw, ok := wafMap[field].(string); ok {
+				val := strings.TrimSpace(raw)
+				if val != "" && !strings.EqualFold(val, "none") {
+					evidence := fmt.Sprintf("AWS Gateway LoadBalancerConfiguration %s/%s attaches AWS WAF %s", object.GetNamespace(), object.GetName(), val)
+					return &model.SecurityPolicy{
+						Type:     "aws-waf",
+						Name:     val,
+						Provider: "aws",
+						Evidence: evidence,
+					}
+				}
+			}
+		}
+	}
+	for _, topField := range []string{"wafv2ACLArn", "wafv2ACLName"} {
+		if raw, ok, _ := unstructured.NestedString(object.Object, "spec", topField); ok {
+			val := strings.TrimSpace(raw)
+			if val != "" && !strings.EqualFold(val, "none") {
+				evidence := fmt.Sprintf("AWS Gateway LoadBalancerConfiguration %s/%s attaches AWS WAF %s", object.GetNamespace(), object.GetName(), val)
+				return &model.SecurityPolicy{
+					Type:     "aws-waf",
+					Name:     val,
+					Provider: "aws",
+					Evidence: evidence,
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func indexAWSGatewayLoadBalancers(objects []unstructured.Unstructured) map[serviceKey]awsGatewayLBInfo {
 	index := map[serviceKey]awsGatewayLBInfo{}
 	configSchemes := map[serviceKey]routeReachability{}
+	configWAFs := map[serviceKey]*model.SecurityPolicy{}
 	configExplicitlyBound := map[serviceKey]bool{}
 	record := func(key serviceKey, info awsGatewayLBInfo) {
 		if existing, ok := index[key]; ok && existing.reachability == routePublic {
+			if info.reachability == routePublic && info.wafPolicy == nil {
+				existing.wafPolicy = nil
+				index[key] = existing
+			}
 			return
 		}
 		index[key] = info
@@ -1065,6 +1189,8 @@ func indexAWSGatewayLoadBalancers(objects []unstructured.Unstructured) map[servi
 		}
 		configKey := serviceKey{namespace: object.GetNamespace(), name: object.GetName()}
 		configSchemes[configKey] = reach
+		wafPolicy := awsLoadBalancerConfigWAF(object)
+		configWAFs[configKey] = wafPolicy
 		targetName, _, _ := unstructured.NestedString(object.Object, "spec", "targetRef", "name")
 		targetKind, _, _ := unstructured.NestedString(object.Object, "spec", "targetRef", "kind")
 		if targetName != "" && (targetKind == "" || targetKind == "Gateway") {
@@ -1074,6 +1200,7 @@ func indexAWSGatewayLoadBalancers(objects []unstructured.Unstructured) map[servi
 				reachability: reach,
 				explicit:     true,
 				evidence:     evidence,
+				wafPolicy:    wafPolicy,
 			})
 			continue
 		}
@@ -1086,6 +1213,7 @@ func indexAWSGatewayLoadBalancers(objects []unstructured.Unstructured) map[servi
 				reachability: reach,
 				explicit:     false,
 				evidence:     evidence,
+				wafPolicy:    wafPolicy,
 			})
 		}
 	}
@@ -1119,6 +1247,7 @@ func indexAWSGatewayLoadBalancers(objects []unstructured.Unstructured) map[servi
 			reachability: reach,
 			explicit:     true,
 			evidence:     evidence,
+			wafPolicy:    configWAFs[configKey],
 		})
 	}
 
@@ -2475,6 +2604,19 @@ func mergeExposure(result map[model.ResourceRef]model.Exposure, ref model.Resour
 			for _, ev := range exposure.Evidence {
 				existing.Evidence = appendUnique(existing.Evidence, ev)
 			}
+			// Fail closed across multiple public routes: SecurityPolicy survives
+			// only when every merged public route carries a SecurityPolicy.
+			if existing.Protection != nil && existing.Protection.SecurityPolicy != nil {
+				if exposure.Protection == nil || exposure.Protection.SecurityPolicy == nil {
+					copied := copyProtection(*existing.Protection)
+					copied.SecurityPolicy = nil
+					if !copied.Enabled && copied.Type == "" {
+						existing.Protection = nil
+					} else {
+						existing.Protection = copied
+					}
+				}
+			}
 			result[ref] = existing
 		}
 		return
@@ -2504,6 +2646,10 @@ func cloneExposure(exposure model.Exposure) model.Exposure {
 
 func copyProtection(protection model.AccessProtection) *model.AccessProtection {
 	copied := protection
+	if protection.SecurityPolicy != nil {
+		sp := *protection.SecurityPolicy
+		copied.SecurityPolicy = &sp
+	}
 	return &copied
 }
 

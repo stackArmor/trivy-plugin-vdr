@@ -2086,6 +2086,173 @@ func targetGroupConfiguration(namespace, name, serviceName, protocol, protocolVe
 	}}
 }
 
+func TestAnalyzeGKEIngressBackendConfigCloudArmorKeepsExposurePublic(t *testing.T) {
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	objects := Objects{
+		Services: []corev1.Service{serviceWithAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/backend-config": `{"default":"web-armor"}`,
+		})},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+		Unstructured: []unstructured.Unstructured{
+			{Object: map[string]any{
+				"apiVersion": "cloud.google.com/v1",
+				"kind":       "BackendConfig",
+				"metadata":   map[string]any{"namespace": "default", "name": "web-armor"},
+				"spec":       map[string]any{"securityPolicy": map[string]any{"name": "prod-armor"}},
+			}},
+		},
+	}
+
+	got := Analyze(inv, objects)
+
+	exposure := got[resourceRef("default", "web", "app", "container", "")]
+	if !exposure.InternetAccessible {
+		t.Fatalf("InternetAccessible = false, want true because Cloud Armor is WAF not auth proxy: %#v", exposure)
+	}
+	if exposure.Protection == nil || exposure.Protection.Enabled {
+		t.Fatalf("Protection = %#v, want non-nil Protection with Enabled=false", exposure.Protection)
+	}
+	if exposure.Protection.SecurityPolicy == nil || exposure.Protection.SecurityPolicy.Type != "cloud-armor" || exposure.Protection.SecurityPolicy.Name != "prod-armor" {
+		t.Fatalf("SecurityPolicy = %#v, want cloud-armor prod-armor", exposure.Protection.SecurityPolicy)
+	}
+	requireEvidence(t, exposure, "GKE BackendConfig default/web-armor attaches Cloud Armor policy prod-armor to Service default/web-svc")
+}
+
+func TestAnalyzeGKEIngressBackendConfigIAPAndCloudArmorCoexist(t *testing.T) {
+	inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+	objects := Objects{
+		Services: []corev1.Service{serviceWithAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/backend-config": `{"default":"web-both"}`,
+		})},
+		Ingresses: []networkingv1.Ingress{ingress("default", "public-ing", "gce", "web-svc", nil)},
+		Unstructured: []unstructured.Unstructured{
+			{Object: map[string]any{
+				"apiVersion": "cloud.google.com/v1",
+				"kind":       "BackendConfig",
+				"metadata":   map[string]any{"namespace": "default", "name": "web-both"},
+				"spec": map[string]any{
+					"iap":            map[string]any{"enabled": true},
+					"securityPolicy": map[string]any{"name": "prod-armor"},
+				},
+			}},
+		},
+	}
+
+	got := Analyze(inv, objects)
+
+	exposure := got[resourceRef("default", "web", "app", "container", "")]
+	if exposure.InternetAccessible {
+		t.Fatalf("InternetAccessible = true, want false when IAP is enabled: %#v", exposure)
+	}
+	if exposure.Protection == nil || !exposure.Protection.Enabled || exposure.Protection.Type != "iap" {
+		t.Fatalf("Protection = %#v, want enabled IAP", exposure.Protection)
+	}
+	if exposure.Protection.SecurityPolicy == nil || exposure.Protection.SecurityPolicy.Name != "prod-armor" {
+		t.Fatalf("SecurityPolicy = %#v, want prod-armor alongside IAP", exposure.Protection.SecurityPolicy)
+	}
+}
+
+func TestAnalyzeAWSALBIngressWAFAnnotations(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/prod-acl/abc-123"
+	inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+
+	objects := Objects{
+		Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+		Ingresses: []networkingv1.Ingress{
+			ingress("default", "alb-waf", "alb", "api-svc", map[string]string{
+				"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+			}),
+		},
+	}
+	got := Analyze(inv, objects)
+	exposure := got[resourceRef("default", "api", "api", "container", "")]
+	if !exposure.InternetAccessible {
+		t.Fatalf("InternetAccessible = false, want true when only WAF is attached: %#v", exposure)
+	}
+	if exposure.Protection == nil || exposure.Protection.Enabled || exposure.Protection.SecurityPolicy == nil {
+		t.Fatalf("Protection = %#v, want SecurityPolicy with Enabled=false", exposure.Protection)
+	}
+	if exposure.Protection.SecurityPolicy.Type != "aws-waf" || exposure.Protection.SecurityPolicy.Name != wafARN {
+		t.Fatalf("SecurityPolicy = %#v, want aws-waf %s", exposure.Protection.SecurityPolicy, wafARN)
+	}
+
+	// Explicit "none" must not be treated as a WAF attachment.
+	objectsNone := Objects{
+		Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+		Ingresses: []networkingv1.Ingress{
+			ingress("default", "alb-no-waf", "alb", "api-svc", map[string]string{
+				"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+				"alb.ingress.kubernetes.io/wafv2-acl-arn": "none",
+			}),
+		},
+	}
+	gotNone := Analyze(inv, objectsNone)
+	if p := gotNone[resourceRef("default", "api", "api", "container", "")].Protection; p != nil {
+		t.Fatalf("Protection = %#v, want nil for wafv2-acl-arn=none", p)
+	}
+}
+
+func TestAnalyzeAWSGatewayLoadBalancerConfigurationWAF(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/gw-acl/xyz-789"
+	inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+	lbc := unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.k8s.aws/v1beta1",
+		"kind":       "LoadBalancerConfiguration",
+		"metadata":   map[string]any{"namespace": "default", "name": "internet-facing-lbc"},
+		"spec": map[string]any{
+			"scheme": "internet-facing",
+			"wafV2":  map[string]any{"webACL": wafARN},
+		},
+	}}
+	objects := Objects{
+		Services: []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+		Unstructured: []unstructured.Unstructured{
+			gatewayWithInfrastructureParametersRef("default", "aws-gw", "aws-alb", "internet-facing-lbc"),
+			httpRoute("default", "aws-route", "aws-gw", "api-svc"),
+			lbc,
+		},
+	}
+	got := Analyze(inv, objects)
+	exposure := got[resourceRef("default", "api", "api", "container", "")]
+	if !exposure.InternetAccessible {
+		t.Fatalf("InternetAccessible = false, want true: %#v", exposure)
+	}
+	if exposure.Protection == nil || exposure.Protection.SecurityPolicy == nil || exposure.Protection.SecurityPolicy.Name != wafARN {
+		t.Fatalf("Protection = %#v, want aws-waf %s", exposure.Protection, wafARN)
+	}
+}
+
+func TestMergeExposureFailsClosedWhenAnyPublicRouteLacksWAF(t *testing.T) {
+	wafARN := "arn:aws:wafv2:us-east-1:111122223333:regional/webacl/prod-acl/abc-123"
+	inv := inventoryWithWorkload("default", "api", map[string]string{"app": "api"}, containerImage("api", "api:v1"))
+	wafIng := ingress("default", "a-waf-ing", "alb", "api-svc", map[string]string{
+		"alb.ingress.kubernetes.io/scheme":        "internet-facing",
+		"alb.ingress.kubernetes.io/wafv2-acl-arn": wafARN,
+	})
+	bareIng := ingress("default", "z-bare-ing", "alb", "api-svc", map[string]string{
+		"alb.ingress.kubernetes.io/scheme": "internet-facing",
+	})
+	for name, ingresses := range map[string][]networkingv1.Ingress{
+		"waf_then_bare": {wafIng, bareIng},
+		"bare_then_waf": {bareIng, wafIng},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := Analyze(inv, Objects{
+				Services:  []corev1.Service{service("default", "api-svc", map[string]string{"app": "api"})},
+				Ingresses: ingresses,
+			})
+			exposure := got[resourceRef("default", "api", "api", "container", "")]
+			if !exposure.InternetAccessible {
+				t.Fatalf("InternetAccessible = false, want true")
+			}
+			if exposure.Protection != nil && exposure.Protection.SecurityPolicy != nil {
+				t.Fatalf("SecurityPolicy = %#v, want nil when a second public route lacks WAF", exposure.Protection.SecurityPolicy)
+			}
+		})
+	}
+}
+
 func requireEvidence(t *testing.T, exposure model.Exposure, want string) {
 	t.Helper()
 	for _, got := range exposure.Evidence {
