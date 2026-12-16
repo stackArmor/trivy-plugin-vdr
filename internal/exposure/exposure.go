@@ -2774,20 +2774,26 @@ func nodePortExposure(svc corev1.Service) serviceExposure {
 	if val, ok := svc.Labels[nodePortReachableLabel]; ok {
 		if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
 			ex.InternetAccessible = b
+			ex.AssessmentStatus = "assessed"
+			ex.AssessmentBasis = "attested"
 			if b {
 				ex.Evidence = []string{fmt.Sprintf(
 					"Service %s/%s is type=NodePort (%s), explicitly marked internet-reachable by label %s=true.",
 					svc.Namespace, svc.Name, ports, nodePortReachableLabel)}
 			} else {
-				ex.Evidence = []string{fmt.Sprintf(
-					"Service %s/%s is type=NodePort (%s), explicitly marked not internet-reachable by label %s=false.",
-					svc.Namespace, svc.Name, ports, nodePortReachableLabel)}
+				ex.Evidence = []string{
+					fmt.Sprintf(
+						"Service %s/%s is type=NodePort (%s), explicitly marked not internet-reachable by label %s=false.",
+						svc.Namespace, svc.Name, ports, nodePortReachableLabel),
+					fmt.Sprintf("justification: Service %s/%s explicitly labeled %s=false.", svc.Namespace, svc.Name, nodePortReachableLabel),
+				}
 			}
 			return serviceExposure{serviceNamespace: svc.Namespace, serviceName: svc.Name, exposure: ex}
 		}
 	}
 	// Missing or unparseable label: unverified, not counted as internet-reachable.
 	ex.InternetAccessible = false
+	ex.AssessmentStatus = "unassessed"
 	ex.Evidence = []string{fmt.Sprintf(
 		"Service %s/%s is type=NodePort (%s); node-IP reachability is unverified and is NOT counted as internet-reachable. Set label %s: \"true\" or \"false\" on the Service to classify it (true if the nodes are internet-facing with the node port reachable).",
 		svc.Namespace, svc.Name, ports, nodePortReachableLabel)}

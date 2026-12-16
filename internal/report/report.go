@@ -1375,17 +1375,20 @@ func formatResourceImages(images []model.ContainerImage) string {
 }
 
 func formatExposure(exposure *model.Exposure) string {
-	if exposure == nil || exposure.AssessmentStatus == "unassessed" {
+	if exposure == nil {
 		return "unknown"
 	}
 	if exposure.InternetAccessible {
 		return "yes"
 	}
-	if exposure.Protection != nil && exposure.Protection.Enabled {
-		return "protected"
-	}
 	if exposure.RouteKind == "Service/NodePort" {
 		return "nodeport"
+	}
+	if exposure.AssessmentStatus == "unassessed" {
+		return "unknown"
+	}
+	if exposure.Protection != nil && exposure.Protection.Enabled {
+		return "protected"
 	}
 	return "no"
 }

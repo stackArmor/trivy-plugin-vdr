@@ -782,7 +782,7 @@
       tbody.textContent = "";
       filtered.forEach(row => {
         const tr = document.createElement("tr");
-        const exposureLabel = row.exposed ? "yes" : (row.exposureStatus === "unassessed" ? "unknown" : (row.exposureKind === "Service/NodePort" ? "nodeport" : "no"));
+        const exposureLabel = row.exposed ? "yes" : (row.exposureKind === "Service/NodePort" ? "nodeport" : (row.exposureStatus === "unassessed" ? "unknown" : "no"));
         const cells = [
           { key: "id", value: row.id },
           { key: "severity", value: row.severity },
