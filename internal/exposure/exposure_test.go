@@ -3303,6 +3303,92 @@ func TestMergeExposureMatrixInitContainersBypassesAndDeepCopy(t *testing.T) {
 	})
 }
 
+func TestAnalyzeGKEManagedNEGPreservesSecurityPolicy(t *testing.T) {
+	appRef := resourceRef("default", "web", "app", "container", "")
+	t.Run("controller-managed NEG exposed_ports covered by GKE Gateway preserves Cloud Armor", func(t *testing.T) {
+		inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+		svc := serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/neg": `{"exposed_ports":{"80":{}}}`,
+		}, servicePort("http", 80))
+		got := Analyze(inv, Objects{
+			CollectionComplete: true,
+			NodesPrivate:       true,
+			Services:           []corev1.Service{svc},
+			Unstructured: []unstructured.Unstructured{
+				gateway("default", "public-gw", "gke-l7-regional-external-managed"),
+				httpRoute("default", "public-route", "public-gw", "web-svc"),
+				gcpBackendPolicyCloudArmor("default", "web-armor", "web-svc", "rally-cloud-armor-policy"),
+			},
+		})
+		ex := got[appRef]
+		if !ex.InternetAccessible || ex.Protection == nil || ex.Protection.SecurityPolicy == nil || ex.Protection.SecurityPolicy.Name != "rally-cloud-armor-policy" {
+			t.Fatalf("expected GKE Gateway + controller NEG to preserve Cloud Armor SecurityPolicy, got %#v", ex)
+		}
+	})
+
+	t.Run("extra uncovered NEG port strips Cloud Armor fail-closed", func(t *testing.T) {
+		inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+		svc := serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/neg": `{"exposed_ports":{"80":{},"9090":{}}}`,
+		}, servicePort("http", 80), servicePort("metrics", 9090))
+		got := Analyze(inv, Objects{
+			CollectionComplete: true,
+			NodesPrivate:       true,
+			Services:           []corev1.Service{svc},
+			Unstructured: []unstructured.Unstructured{
+				gateway("default", "public-gw", "gke-l7-regional-external-managed"),
+				httpRoute("default", "public-route", "public-gw", "web-svc"),
+				gcpBackendPolicyCloudArmor("default", "web-armor", "web-svc", "rally-cloud-armor-policy"),
+			},
+		})
+		ex := got[appRef]
+		if !ex.InternetAccessible || (ex.Protection != nil && ex.Protection.SecurityPolicy != nil) {
+			t.Fatalf("expected extra uncovered NEG port 9090 to strip SecurityPolicy, got %#v", ex)
+		}
+	})
+
+	t.Run("unparseable NEG port key strips Cloud Armor fail-closed", func(t *testing.T) {
+		inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+		svc := serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/neg": `{"exposed_ports":{"http":{}}}`,
+		}, servicePort("http", 80))
+		got := Analyze(inv, Objects{
+			CollectionComplete: true,
+			NodesPrivate:       true,
+			Services:           []corev1.Service{svc},
+			Unstructured: []unstructured.Unstructured{
+				gateway("default", "public-gw", "gke-l7-regional-external-managed"),
+				httpRoute("default", "public-route", "public-gw", "web-svc"),
+				gcpBackendPolicyCloudArmor("default", "web-armor", "web-svc", "rally-cloud-armor-policy"),
+			},
+		})
+		ex := got[appRef]
+		if !ex.InternetAccessible || (ex.Protection != nil && ex.Protection.SecurityPolicy != nil) {
+			t.Fatalf("expected invalid NEG port key to strip SecurityPolicy, got %#v", ex)
+		}
+	})
+
+	t.Run("controller-managed NEG covered by internal GKE Gateway stays assessed non-reachable", func(t *testing.T) {
+		inv := inventoryWithWorkload("default", "web", map[string]string{"app": "web"}, containerImage("app", "web:v1"))
+		svc := serviceWithPortsAndAnnotations("default", "web-svc", map[string]string{"app": "web"}, map[string]string{
+			"cloud.google.com/neg": `{"exposed_ports":{"80":{}}}`,
+		}, servicePort("http", 80))
+		got := Analyze(inv, Objects{
+			CollectionComplete: true,
+			NodesPrivate:       true,
+			Services:           []corev1.Service{svc},
+			Unstructured: []unstructured.Unstructured{
+				gateway("default", "internal-gw", "gke-l7-rilb"),
+				httpRoute("default", "internal-route", "internal-gw", "web-svc"),
+			},
+		})
+		ex := got[appRef]
+		if ex.InternetAccessible || ex.AssessmentStatus != "assessed" {
+			t.Fatalf("expected internal GKE Gateway with controller NEG to stay assessed non-reachable, got %#v", ex)
+		}
+	})
+}
+
 func requireEvidence(t *testing.T, exposure model.Exposure, want string) {
 	t.Helper()
 	for _, got := range exposure.Evidence {
